@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+> **The fork line.** From here up, entries are this fork's (Prozzta/guppyos) independently
+> versioned 1.1.x releases, taken from their GitHub release notes (published releases begin at
+> v1.1.79). The fork is based on upstream
+> v0.4.5 (below). Earlier 1.1.x releases are described on the
+> [releases page](https://github.com/Prozzta/guppyos/releases).
+
+## [1.1.108] — 2026-11-29
+
+**Mail and the memory ledger no longer pause the app on a large hive, the heavy-job slot goes to the agent it was meant for, and background saves on Windows are no longer lost while a file is being read.**
+Rollback: 1.1.107 (reinstall).
+
 ### Fixed
 
 - **Mail about the card an agent is working on wakes it at once.** A status mail (inform or agree)
@@ -153,11 +164,13 @@ All notable changes to this project are documented here. The format is based on
   A waiting file now clears only the holder it saw, never a newer one.
   (TEST-GATE-SLOT-TAKEOVER-107)
 
-> **The fork line.** From here up, entries are this fork's (Prozzta/guppyos) independently
-> versioned 1.1.x releases, taken from their GitHub release notes (published releases begin at
-> v1.1.79). The fork is based on upstream
-> v0.4.5 (below). Earlier 1.1.x releases are described on the
-> [releases page](https://github.com/Prozzta/guppyos/releases).
+### Please check (live, on this release)
+
+- **No pauses with a busy floor:** with several agents running and mail flowing, confirm that the
+  window stays responsive (no freezes of half a second or more while mail is delivered).
+- **Mail wakes the agent on its own card:** send a status mail that names a card an agent is
+  working on, and confirm the agent wakes at once instead of up to 30 minutes later.
+- **Archiving sticks:** close an agent's tab, restart Guppy, and confirm the agent stays archived.
 
 ## [1.1.107] — 2026-11-17
 
@@ -2445,7 +2458,7 @@ palace, and starts far fewer processes for agent hooks.** Source `595dd3b5`; rol
   per ~170-byte chunk (a 3.26 MB burst: 20,683 messages → 197). Keystroke echo is still sent
   immediately.
 
-## Fork milestones (1.1.45 – 1.1.107)
+## Fork milestones (1.1.45 – 1.1.108)
 
 > Moved here from the README. This is the shape of the fork line, milestone by milestone; the
 > dated entries above and the [releases page](https://github.com/Prozzta/guppyos/releases) have the detail.
@@ -2662,9 +2675,12 @@ wholesale merges. The shape of the line, as evidence for the three ideas in the 
 - **Terminal kills bound to their own process** (1.1.106) — Guppy holds
   each terminal's process from its start, so no kill can reach a reused process id; the terminal
   font is fixed on Electron 45, and every UI font is bundled.
-- **Terminal colours and fonts in Settings** (1.1.107, the current release) — agent terminals
+- **Terminal colours and fonts in Settings** (1.1.107) — agent terminals
   colour paths (relative ones too), commit IDs, versions and errors without changing the pty
   output, and the terminal font is picked in Settings from four bundled faces.
+- **No pauses from mail and memory on a large hive** (1.1.108, the current release) — mail
+  delivery, the mail ledger and a damaged memory ledger no longer hold the app on a long history,
+  the heavy-job slot reaches the agent it was reserved for, and background saves survive a reader.
 
 Every milestone carries a dated human acceptance and evidence tag in the fork's
 internal mission ledger; this section keeps only the shape.
