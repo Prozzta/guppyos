@@ -193,6 +193,33 @@ test('an authority read is one of the reads: the wait covers it, and after dispo
   assert.equal(g.calls, before, 'an authority read asked for after dispose() opened the file');
 });
 
+test('a cached registry pass admitted before dispose carries its admission beyond its stat', async (t) => {
+  const w = await world(t);
+  const registry = path.join(w.hive.root(), 'registry.json');
+  const real = fs.promises.stat;
+  const g = { open: 0, gated: true, release: () => {}, entered: () => {} };
+  fs.promises.stat = async function gatedRegistryStat(p, ...rest) {
+    if (path.resolve(String(p)) !== path.resolve(registry)) return real.call(fs.promises, p, ...rest);
+    g.open++; g.entered();
+    try {
+      if (g.gated) await new Promise((go) => { g.release = go; });
+      return await real.call(fs.promises, p, ...rest);
+    } finally { g.open--; }
+  };
+  t.after(() => { g.gated = false; g.release(); fs.promises.stat = real; });
+
+  // integrityIssuesAsync() invokes this cache pass for registry.json. Exercise it alone so the
+  // deterministic gate cannot be satisfied by the parallel tasks.json authority leg.
+  const reading = w.hive.readAuthoritativeJsonCachedAsync(registry, () => w.hive.emptyRegistry());
+  await started(g, () => g.open === 1, reading);
+  w.hive.dispose();
+  g.gated = false;
+  g.release();
+  assert.ok(await reading,
+    'a registry pass that began before dispose completes after its stat is released');
+  await w.hive.drainReads();
+});
+
 test('the authority stat is counted too: shutdown waits for it before the hive folder can be removed', async (t) => {
   const w = await world(t);
   const tasks = path.join(w.hive.root(), 'tasks.json');

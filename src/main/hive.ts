@@ -929,9 +929,11 @@ export class HiveManager {
   private readTextAsync(p: string): Promise<string> {
     return this.countedRead(p, () => fsPromises.readFile(p, 'utf8'));
   }
-  /** Runs one async read of p as this manager's own: refused after dispose(), waited for by drainReads(). */
-  private async countedRead<T>(p: string, read: () => Promise<T>): Promise<T> {
-    if (this.readsRefused) throw new HiveDisposedError(p);
+  /** Runs one async read of p as this manager's own: refused after dispose(), waited for by drainReads().
+   * An admitted child belongs to a pass that started before dispose(), so it keeps that pass's
+   * admission while still contributing its own open I/O to the drain. */
+  private async countedRead<T>(p: string, read: () => Promise<T>, admitted = false): Promise<T> {
+    if (this.readsRefused && !admitted) throw new HiveDisposedError(p);
     this.asyncReads++;
     try { return await read(); } finally {
       if (--this.asyncReads === 0) for (const done of this.readDrained.splice(0)) done();
@@ -7362,10 +7364,10 @@ export class HiveManager {
     }
   }
   /** Async equivalent for the renderer's integrity poll; see integrityIssuesAsync(). */
-  private async readAuthoritativeJsonAsync<T>(p: string, onMissing: () => T): Promise<T> {
+  private async readAuthoritativeJsonAsync<T>(p: string, onMissing: () => T, admitted = false): Promise<T> {
     let raw: string;
     try {
-      raw = await this.countedRead(p, async () => await readFileTracked(p, 'utf8'));
+      raw = await this.countedRead(p, async () => await readFileTracked(p, 'utf8'), admitted);
     } catch (error) {
       if (error instanceof HiveDisposedError) throw error;
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -7460,25 +7462,27 @@ export class HiveManager {
    * remain uncached. The disk work runs in libuv instead of Electron main.
    */
   private async readAuthoritativeJsonCachedAsync<T>(p: string, onMissing: () => T): Promise<T> {
-    const now = this.authorityNow();
-    // This method yields for stat/read. Capture the generation before either yield so an
-    // intervening write, guard, watcher, or fallback invalidation cannot revive old bytes.
-    let generation = this.authorityGeneration.get(p) ?? 0;
-    const cached = this.authorityCache.get(p);
-    const st = await this.countedRead(p, () => fsPromises.stat(p)).catch(() => null);
-    if (st && cached && cached.key === statKey(st) && (this.authorityGeneration.get(p) ?? 0) === generation) {
-      cached.checkedAt = now;
-      return cached.value as T;
-    }
-    generation = this.invalidateAuthorityCache(p);
-    const value = await this.readAuthoritativeJsonAsync<T>(p, onMissing);
-    if (!st) return value;
-    const frozen = authorityDeepFreeze(value);
-    if ((this.authorityGeneration.get(p) ?? 0) !== generation) return frozen;
-    this.authorityCache.set(p, { key: provenStatKey(st, this.authorityWall()), value: frozen, checkedAt: now });
-    this.ensureAuthorityFallback();
-    this.watchAuthority(p);
-    return frozen;
+    return this.countedRead(p, async () => {
+      const now = this.authorityNow();
+      // This method yields for stat/read. Capture the generation before either yield so an
+      // intervening write, guard, watcher, or fallback invalidation cannot revive old bytes.
+      let generation = this.authorityGeneration.get(p) ?? 0;
+      const cached = this.authorityCache.get(p);
+      const st = await this.countedRead(p, () => fsPromises.stat(p), true).catch(() => null);
+      if (st && cached && cached.key === statKey(st) && (this.authorityGeneration.get(p) ?? 0) === generation) {
+        cached.checkedAt = now;
+        return cached.value as T;
+      }
+      generation = this.invalidateAuthorityCache(p);
+      const value = await this.readAuthoritativeJsonAsync<T>(p, onMissing, true);
+      if (!st) return value;
+      const frozen = authorityDeepFreeze(value);
+      if ((this.authorityGeneration.get(p) ?? 0) !== generation) return frozen;
+      this.authorityCache.set(p, { key: provenStatKey(st, this.authorityWall()), value: frozen, checkedAt: now });
+      this.ensureAuthorityFallback();
+      this.watchAuthority(p);
+      return frozen;
+    });
   }
   /**
    * LAG-SYNC-IO-107: read `p` into the cache with no synchronous fs. A watch event and the
@@ -7494,42 +7498,44 @@ export class HiveManager {
    * proven key of the cached value (and, for the guard, of the bytes it last handled: `known`).
    */
   private async loadAuthorityAsync(p: string, wantContent: boolean, known: string | null): Promise<TaskLedgerRead | 'unchanged' | null> {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const generation = this.authorityGeneration.get(p) ?? 0;
-      const overtaken = (): boolean => (this.authorityGeneration.get(p) ?? 0) !== generation;
-      // The key is taken BEFORE the read: a change between the two re-reads at the next revalidate.
-      const st = await this.countedRead(p, () => fsPromises.stat(p)).catch(() => null);
-      if (overtaken()) continue;
-      if (!st) { this.invalidateAuthorityCache(p); return null; }
-      const key = statKey(st);
-      const entry = this.authorityCache.get(p);
-      if (entry && entry.key === key) {
-        entry.checkedAt = this.authorityNow();
-        if (!wantContent || known === key) return 'unchanged';
-      }
-      let raw: string;
-      try {
-        raw = await this.countedRead(p, async () => await readFileTracked(p, 'utf8'));
-      } catch {
+    return this.countedRead(p, async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const generation = this.authorityGeneration.get(p) ?? 0;
+        const overtaken = (): boolean => (this.authorityGeneration.get(p) ?? 0) !== generation;
+        // The key is taken BEFORE the read: a change between the two re-reads at the next revalidate.
+        const st = await this.countedRead(p, () => fsPromises.stat(p), true).catch(() => null);
         if (overtaken()) continue;
-        this.invalidateAuthorityCache(p);
-        return null;
+        if (!st) { this.invalidateAuthorityCache(p); return null; }
+        const key = statKey(st);
+        const entry = this.authorityCache.get(p);
+        if (entry && entry.key === key) {
+          entry.checkedAt = this.authorityNow();
+          if (!wantContent || known === key) return 'unchanged';
+        }
+        let raw: string;
+        try {
+          raw = await this.countedRead(p, async () => await readFileTracked(p, 'utf8'), true);
+        } catch {
+          if (overtaken()) continue;
+          this.invalidateAuthorityCache(p);
+          return null;
+        }
+        if (overtaken()) continue;
+        let parsed: unknown;
+        try { parsed = JSON.parse(raw); } catch { this.invalidateAuthorityCache(p); return null; }
+        this.quarantinedJsonFingerprints.delete(p);
+        this.authorityIssues.delete(p);
+        const frozen = authorityDeepFreeze(parsed);
+        const proven = provenStatKey(st, this.authorityWall());
+        // Advance the epoch with the install: an async read that started before it holds older bytes.
+        this.authorityGeneration.set(p, generation + 1);
+        this.authorityCache.set(p, { key: proven, value: frozen, checkedAt: this.authorityNow() });
+        this.ensureAuthorityFallback();
+        this.watchAuthority(p);
+        return { content: raw, parsed: frozen, key: proven, primed: true };
       }
-      if (overtaken()) continue;
-      let parsed: unknown;
-      try { parsed = JSON.parse(raw); } catch { this.invalidateAuthorityCache(p); return null; }
-      this.quarantinedJsonFingerprints.delete(p);
-      this.authorityIssues.delete(p);
-      const frozen = authorityDeepFreeze(parsed);
-      const proven = provenStatKey(st, this.authorityWall());
-      // Advance the epoch with the install: an async read that started before it holds older bytes.
-      this.authorityGeneration.set(p, generation + 1);
-      this.authorityCache.set(p, { key: proven, value: frozen, checkedAt: this.authorityNow() });
-      this.ensureAuthorityFallback();
-      this.watchAuthority(p);
-      return { content: raw, parsed: frozen, key: proven, primed: true };
-    }
-    return null;
+      return null;
+    });
   }
   private readonly authorityRefreshes = new Map<string, Promise<void>>();
   private readonly authorityRefreshAgain = new Set<string>();
