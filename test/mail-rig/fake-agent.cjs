@@ -101,12 +101,12 @@ class FakeAgent {
       try {
         fs.writeFileSync(tmp, body);
         fs.renameSync(tmp, this.composerFile);
-        if (tries > 1) this.rec('composer-write-retried', { tries, seq: this.echoSeq });
+        if (tries > 1) this.rec('composer-write-retried', { tries, seq: this.echoSeq, ms: Date.now() - (giveUpAt - COMPOSER_WRITE_GIVE_UP_MS) });
         return;
       } catch (e) {
         const code = e && e.code;
         if (!COMPOSER_WRITE_RETRY.has(code) || Date.now() >= giveUpAt) {
-          this.rec('composer-write-failed', { code, tries, seq: this.echoSeq, error: String(e) });
+          this.rec('composer-write-failed', { code, tries, seq: this.echoSeq, ms: Date.now() - (giveUpAt - COMPOSER_WRITE_GIVE_UP_MS), error: String(e) });
           return;
         }
         if (tries === 1) this.rec('composer-write-blocked', { code, seq: this.echoSeq });
@@ -148,15 +148,43 @@ class FakeAgent {
     // and scenario.echoLagAfterMs (FLAKE-ISO-ECHO-LAG-191) is the lag of every chunk after them
     // (the erase's own lag, apart from the staged text's).
     // Always IN ORDER: a later chunk is never processed before an earlier, delayed one.
+    // MAIL-RIG-G1-NO-ECHO-108 echo-hold seam: with scenario.echoHold the stub reads NO stdin chunk
+    // (so it echoes nothing) until the 'echo-release' cue, then reads them all in order. A hold on
+    // an event, not a lag in ms: a test can state "the keys are not on the screen yet" as a fact.
+    //
+    // FLAKE-RIG176-STARVED-STUB-NO-ENTER-108: scenario.echoLagFrom = 'enter' gives the lag only to
+    // a chunk that carries the submitting Enter, and scenario.echoGapFrom = 'enter' does the same
+    // for echoGapMs. Both are off by default. Lag and gap on the staged TEXT put its echo seconds
+    // after the stage write, inside reach of the product's 10 s commit budget on a starved host;
+    // on the Enter alone they still queue the Enter behind the echo, which is what the cells test.
+    // Whether a chunk carries the Enter, and so its lag and its gap, is decided HERE, as the chunk
+    // arrives and in arrival order, and travels with the chunk into onInput. Nothing is read at
+    // processing time, when a later chunk may already have arrived.
+    this.echoHeld = this.scenario.echoHold ? [] : null;
+    const carriesEnter = enterScanner();
+    const gapFor = (enter) => (this.scenario.echoGapFrom === 'enter' && !enter ? 0 : Number(this.scenario.echoGapMs) || 0);
+    this.gapFor = gapFor;
     let lagged = 0; let lastDue = 0;
+    this.traceEcho = (Number(this.scenario.echoLagMs) || 0) > 0 || (Number(this.scenario.echoLagAfterMs) || 0) > 0;
     process.stdin.on('data', (d) => {
-      const lag = Number(this.scenario.echoLagMs) || 0;
+      const enter = carriesEnter(d);
+      const keyed = this.scenario.echoLagFrom === 'enter' || this.scenario.echoGapFrom === 'enter';
+      if (keyed && enter) this.rec('enter-arrived', {});
+      if (this.echoHeld) { this.echoHeld.push({ d, enter }); return; }
+      const lag = this.scenario.echoLagFrom === 'enter' && !enter ? 0 : Number(this.scenario.echoLagMs) || 0;
       const limit = this.scenario.echoLagChunks === undefined ? Infinity : Number(this.scenario.echoLagChunks);
-      const after = Number(this.scenario.echoLagAfterMs) || 0;
+      const after = this.scenario.echoLagFrom === 'enter' && !enter ? 0 : Number(this.scenario.echoLagAfterMs) || 0;
       const due = Math.max(Date.now() + (lag > 0 && lagged < limit ? lag : after), lastDue);
       if (lag > 0 && lagged < limit) lagged += 1;
       lastDue = due;
-      if (due <= Date.now()) this.onInput(d); else setTimeout(() => this.onInput(d), due - Date.now());
+      // FLAKE-ISO-ECHO-LAG-176-COMMIT-NOT-VISIBLE-ELECTRON-108: in a lag scenario, when each chunk
+      // ARRIVED and when it is due. 'pty-input' is stamped at processing time (after the lag), so
+      // without this a late PTY delivery and a stalled stub read the same in a red's timeline.
+      // ISO-ECHO-DIAG-TIMING-NEUTRAL-108: kept in memory and carried on the chunk into its
+      // pty-input row. No write here: a sync append per chunk on the input path is an observer cost.
+      const how = { gap: gapFor(enter) };
+      if (this.traceEcho) { how.arrivedAt = now(); how.dueIn = due - how.arrivedAt; }
+      if (due <= Date.now()) this.onInput(d, how); else setTimeout(() => this.onInput(d, how), due - Date.now());
     });
     process.stdin.resume();
     this.out(`fake ${this.flavour} agent ${this.agentId}\r\n`);
@@ -212,15 +240,22 @@ class FakeAgent {
 
   // ————————————————————————————————————————————————————————————— the terminal
 
-  onInput(d) {
-    this.rec('pty-input', { data: d });
+  // `how.gap` is this chunk's echo gap, decided by the stdin handler when the chunk arrived.
+  onInput(d, how) {
+    // ISO-ECHO-DIAG-TIMING-NEUTRAL-108: in a lag scenario this row also carries the chunk's arrival
+    // and the echo it makes. That echo goes out later in this same synchronous call (unless held),
+    // after writeComposer: it leaves at this row's t, or, when the composer write was refused, at the
+    // composer-write-retried/failed row's t. No echo-written row is added for it.
+    this.rec('pty-input', how && how.arrivedAt !== undefined
+      ? { data: d, arrivedAt: how.arrivedAt, dueIn: how.dueIn, echo: this.hung ? null : this.echoSeq + 1 } : { data: d });
     if (this.hung) return;
     // RIG-176-LOAD-FLAKE (1.1.91): with echoGapMs, EVERYTHING this input makes the stub print
     // (the Enter's \r\n, a turn's output) goes out in ONE write with its echo, and later output
     // queues behind it, as a TUI draws one frame. Before, the \r\n went out at once and the
     // cleared composer a gap later: a new output generation with our text still shown, which
     // a starved stub stretched past SUBMIT_VERIFY_WINDOW_MS into a false "Enter lost" proof.
-    const gap = Number(this.scenario.echoGapMs) || 0;
+    const gap = how ? how.gap : Number(this.scenario.echoGapMs) || 0;
+    const keyed = this.scenario.echoLagFrom === 'enter' || this.scenario.echoGapFrom === 'enter';
     if (gap > 0 && !this.held) this.held = [];
     let s = d;
     while (s.length) {
@@ -255,9 +290,14 @@ class FakeAgent {
           const all = (this.held || []).join('');
           this.held = null; this.heldTimer = null;
           this.out(all);
+          if (keyed) this.rec('echo-written', { seq: this.echoSeq, held: true });
         }, gap);
       }
-    } else this.out(echo);
+    } else {
+      const behind = !!this.held;   // a held frame is still out: out() queues this echo behind it
+      this.out(echo);
+      if (keyed && !behind) this.rec('echo-written', { seq: this.echoSeq });
+    }
   }
 
   submit() {
@@ -328,9 +368,18 @@ class FakeAgent {
       case 'hang': this.hung = true; this.writeComposer(); return;   // J-LF2: the driver's stubsIdle skips a hung stub
       case 'unhang': this.hung = false; this.writeComposer(); return;
       case 'echo-lag': this.scenario = { ...this.scenario, echoLagMs: Number(cue.ms) || 0, echoLagAfterMs: Number(cue.ms) || 0 }; return;   // ISO seam: the load ends
+      // MAIL-RIG-G1-NO-ECHO-108: end the echo hold `afterMs` from now; chunks that arrive meanwhile
+      // join the same queue, so the order holds.
+      case 'echo-release': {
+        const q = this.echoHeld;
+        if (!q) return;
+        setTimeout(() => { this.echoHeld = null; for (const h of q) this.onInput(h.d, { gap: this.gapFor(h.enter) }); }, Number(cue.afterMs) || 0);
+        return;
+      }
       case 'interrupt': this.interrupt('cue'); return;
       // LOAD-FLAKES-176 (Jim A1): from now on every hook and turn start waits this long first (a
       // loaded machine, on purpose, for one phase of a test; RIG_SLOW_STUB_MS does it from spawn).
+      case 'hook-lag': this.scenario.hookLagMs = Number(cue.ms) || 0; return;
       case 'slow-starts': this.scenario.slowStubMs = Number(cue.ms) || 0; return;
       // TEST-FLAKE-MAILRIG-C1: a turn start held until the DRIVER releases it, not for a real time.
       // `slow-starts` held it N ms of wall clock, so whether the driver saw the re-wake while it was
@@ -650,8 +699,14 @@ class FakeAgent {
   /** Fire one hook through this flavour's real transport. Resolves {response, transport, exit}. */
   async hook(event, extra) {
     if (this.hung) return null;
+    // FLAKE-MAIL-RIG-SCENARIO-HUMAN-TURN-ACTED-TIMEOUT-108: the 'hook' record below is written only when the hook
+    // RETURNS, so a POST still in flight looked like a stub that never sent it. 'hook-start' marks the send.
+    this.rec('hook-start', { event });
     // LOAD-FLAKES-176: a slow machine, reproduced on purpose (RIG_SLOW_STUB_MS, see driver.cjs).
     if (this.scenario.slowStubMs > 0) await sleep(this.scenario.slowStubMs);
+    // Test-only seam (same card): a delay AFTER hook-start, in hooks only (runTurn's own sleep is not it), so a
+    // hook in flight reproduces on its own; the 'hook-lag' cue sets it for the NEXT hooks (the Stop).
+    if (this.scenario.hookLagMs > 0) await sleep(this.scenario.hookLagMs);
     const payload = this.payloadFor(event, extra);
     let r;
     if (this.hookMode === 'exit127' || (this.hookMode === 'ups-silent' && (event === 'UserPromptSubmit' || event === 'PreInvocation' || event === 'BeforeAgent'))) {
@@ -769,6 +824,32 @@ class FakeAgent {
 
 // ————————————————————————————————————————————————————————————— helpers
 
+/**
+ * FLAKE-RIG176-STARVED-STUB-NO-ENTER-108: does a stdin chunk carry the submitting Enter?
+ * Returns a function to call once per chunk, in arrival order. A `\r` inside a bracketed paste
+ * (`\x1b[200~` ... `\x1b[201~`) is pasted text, not the Enter. The in-paste state carries from one
+ * chunk to the next, and so does a paste marker that stdin split between two chunks: its first
+ * part is kept and read together with the next chunk.
+ */
+function enterScanner() {
+  const MARKS = ['\x1b[200~', '\x1b[201~'];
+  let inPaste = false;
+  let tail = '';
+  return (chunk) => {
+    let s = tail + String(chunk);
+    tail = '';
+    let enter = false;
+    while (s.length) {
+      if (s.startsWith(MARKS[0])) { inPaste = true; s = s.slice(6); continue; }
+      if (s.startsWith(MARKS[1])) { inPaste = false; s = s.slice(6); continue; }
+      if (s.length < 6 && MARKS.some((m) => m.startsWith(s))) { tail = s; break; }   // a split marker
+      if (s[0] === '\r' && !inPaste) enter = true;
+      s = s.slice(1);
+    }
+    return enter;
+  };
+}
+
 /** The context the provider hands its model, from a hook response in the provider's own contract. */
 function contextOf(resp, flavour, event) {
   if (!resp || typeof resp !== 'object') return '';
@@ -846,4 +927,4 @@ const appendLine = (p, obj) => { try { fs.appendFileSync(p, `${JSON.stringify(ob
 const pad = (n) => String(n).padStart(2, '0');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-module.exports = { main, parseCodexConfig, contextOf };
+module.exports = { main, parseCodexConfig, contextOf, enterScanner };

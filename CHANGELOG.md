@@ -12,6 +12,166 @@ All notable changes to this project are documented here. The format is based on
 > v0.4.5 (below). Earlier 1.1.x releases are described on the
 > [releases page](https://github.com/Prozzta/guppyos/releases).
 
+## [1.1.108] — 2026-11-29
+
+**Mail and the memory ledger no longer pause the app on a large hive, the heavy-job slot goes to the agent it was meant for, and background saves on Windows are no longer lost while a file is being read.**
+Rollback: 1.1.107 (reinstall).
+
+### Fixed
+
+- **Mail about the card an agent is working on wakes it at once.** A status mail (inform or agree)
+  that answered nothing the agent had asked was held for up to 30 minutes, even when it named the
+  card the agent was working on. A go-ahead for a test slot, sent as a reply to another agent's
+  mail, sat held for 30 minutes that way. Mail now wakes the agent when it names a card that the
+  board shows as that agent's and in progress. Other status mail is held as before.
+  (FLOOR-INBOX-HOLD-DELAYS-BENCH-GO-108)
+- **`heavy next <agent>` hands the slot to an agent that is not in the queue.** The name used to
+  matter only once the agent asked for the slot itself, so a slot that came free with nobody
+  queued stayed free and the agent was not told. Now the slot is reserved for the named agent for
+  5 minutes when it comes free, or at once when it is already free, and the agent is woken with a
+  "HEAVY SLOT FREE" notice. It gets the whole machine, and goes ahead of the queue. If it does not
+  start its job in time the slot passes on and it is told. Agents in the queue are served as
+  before. (FLOOR-INBOX-HOLD-DELAYS-BENCH-GO-108)
+- **A background save is no longer lost when something is reading the file (Windows).** The async
+  writers (write-behind files, capacity, the task ledger guard) published with a plain rename, which
+  Windows refuses while a reader holds the file open. They retried for about 200 ms and then gave up:
+  with a reader holding the file for 300 ms, 20 of 20 writes failed. They now use the same POSIX
+  rename as the sync writers, run on a worker thread so the main thread never waits for it: 20 of 20
+  land, with no retry. The plain rename stays as the fallback.
+- **A mail ledger save never writes the whole file on the main thread while another save of it is
+  still running.** Ledger saves already run off the main thread (tmp file, then rename). The one
+  exception was a save that found an older write of the same file still under way, for example the
+  last save of a ledger that was just reset or moved to a new home. That save wrote the whole file
+  on the main thread, which for god's ledger (3.4 MB) held the app for about 20 to 30 ms. It now
+  waits one coalesce period and tries again, so it starts after the older write ends and lands
+  after it. Quit, reset and home change still write synchronously, as before.
+
+- **A script that starts Electron now waits for the heavy-job slot.** The lock judged a call by its
+  command line, so `node repro.cjs` looked light even when the script started a hidden Electron run.
+  Two such runs went ahead while another agent held the slot. The heavy preload now watches what
+  every agent node process actually starts. Before the first child whose executable is
+  electron(.exe) (not ELECTRON_RUN_AS_NODE), it asks for the slot once and keeps it until the process
+  exits. This covers spawn, exec, execFile, fork, spawnSync and execFileSync. Inside the agent's own
+  held run (a suite) it shares that run's slot at once. Inside a light run (a single test file) it
+  waits, and the single-file run stays counted. A single test file that starts no Electron stays
+  light. Not covered: Electron named only inside a shell line, which the command-line classifier
+  still reads.
+
+- **A DEV build that refuses to start (exit 97) no longer crashes on the way out.** When the live
+  isolation check found DEV paths overlapping Stable, Guppy called `app.exit(97)` inside its
+  whenReady startup callback. Electron 45 can crash tearing down from inside a startup callback
+  (0xC0000005; 1 in 3000 runs of the same shape on a loaded machine). The exit now runs one loop
+  turn later, with the same code 97 (0 in 3000). The single-instance refusal (exit 96) runs before
+  ready and was measured clean (0 in 3000), so it is unchanged.
+
+- **A reserved heavy slot now stays reserved for the agent that was told about it.** When a suite
+  or an install had to wait, Guppy told the agent "HEAVY SLOT FREE" once the slot was its turn.
+  If that agent also had a test process of its own waiting, that process took the slot a few
+  milliseconds later and used up the reservation. When it ended, the slot went to the next agent,
+  and the suite the agent had been told to run was refused again (seen three times in a row). The
+  reservation now survives the agent's own test processes and is used only by the call the agent
+  makes for it, so another agent's install or suite waits until then.
+  A single test file started by a script (`node mut.cjs`, `bash x.sh`) no longer waits for the
+  slot either: it runs at once, like a single file typed directly. This is limited to one such
+  run at a time per agent; a second one alive at the same time, a run of several files and a whole
+  suite still wait. (HEAVY-RESERVATION-BIND-108)
+
+- **The Electron native-module check no longer crashes now and then as it exits.** The test that
+  loads every native module under Electron 45 ended with `app.exit()` the moment the app was
+  ready. About once in a thousand runs on a busy machine, Electron then crashed in its own
+  shutdown (0xC0000005), and the check failed even though every module had loaded. The crash
+  happens with no native module loaded at all, so it is in Electron, not in our modules. The check
+  now quits normally, which does not crash. Guppy's own quit was tested the same way and was not
+  affected. (ELECTRON-EXIT-AV)
+- **Two more short freezes while mail is being delivered are gone.** After delivering a message,
+  Guppy moved the sender's file into its sent folder and waited for the disk before doing anything
+  else; one such move was seen holding the app for half a second. And when it saved the list of
+  memory keys, it built the whole file's text in one go, which takes longer as the list grows.
+  The move now happens in the background while the delivery pass waits for it (the same for a
+  repeated message that is set aside and for a rejected file), and the key list
+  is built and written in small pieces. A delivered message is still never delivered twice or
+  lost, and the saved key list is the same file, byte for byte. (LAG-SYNC-FS-TAIL-108)
+- **Three more short freezes on a slow disk are gone.** Once a second, when Guppy wrote a row to
+  its log, it first asked the disk whether the log file had been deleted, and waited for the
+  answer (seen holding the app for 0.6 s). Before delivering a message it asked the disk whether
+  the recipient has an inbox, and waited (0.25 s). And when it added up the lifetime cost it
+  listed the cost-ledger folder and waited (0.2 s). All three questions are now asked in the
+  background. Log rows are still written at once, in order, and none is lost or written twice:
+  if the log turns out to have been deleted, the rows written while the question was open are
+  written again into the new file. The log still rotates at 8 MB. One difference: if the log has
+  been deleted and Guppy is killed before the answer arrives, the rows written while it waited
+  are lost with the deleted file (before, only rows from the second before the check were).
+  (LAG-SYNC-FS-LOG-108)
+- **The claims drill's key reader no longer crashes now and then as it exits.** The drill reads its
+  key through a small windowless Electron app that called `app.exit()` straight from Electron's
+  "ready" callback, before Electron had finished starting up. About once in a hundred fast runs on a
+  busy machine, Electron then crashed in its own shutdown (0xC0000005 or 0xFFFF7002), which
+  replaced the reader's real exit code. It now exits one event-loop turn later, once startup is
+  done, with the same exit code (0, 4 or 5). (E45-EXIT-KEYUNWRAP-108)
+- **Mail arrives and fleet status updates without pausing the app on a long mail history.** For
+  every message it delivered, Guppy searched an agent's whole mail record to check whether the
+  message was already there. On every status update, it searched that record again to count what
+  was still waiting. With a few thousand records, each search took more than half a second. Guppy
+  now keeps both answers up to date as mail changes, so each check takes about the same time
+  however long the history is. The answers are exactly the same as before. (LAG-LEDGER-SCANS-108)
+- **Each mail change no longer gets slower as an agent's mail history grows.** Every time a message
+  was delivered, read or closed, Guppy copied the agent's whole mail record before changing one
+  entry: about 1 ms per change at 4,200 records, on the thread that draws the window. Now each new
+  version of the record shares the previous one and stores only what changed, so a change costs the
+  same at any size. Older versions are never changed, and the record reads exactly as before.
+  (LAG-LEDGER-DRAFT-COPY-108)
+- **A large mail backlog no longer freezes the app for up to a second at a time.** When an agent
+  had many messages waiting, Guppy decided which of them could wait quietly by reading through
+  whole mail records again for every single message, on every check. It now reads each mail
+  record once per check, however many messages are waiting. Which messages wake an agent and
+  which wait is unchanged. (LAG-QUIET-PENDING-108)
+- **A damaged memory ledger no longer freezes the app about once a minute.** When an agent's
+  memory ledger failed its integrity check (for example, it no longer reached the last point
+  Guppy had recorded for it), Guppy read and checked the whole ledger again every time anything
+  asked about it, including its own once-a-minute check. On a large ledger that held the app for
+  up to a second and a half each time. Guppy now checks a damaged ledger in full once and keeps
+  that result for as long as the ledger files, the recorded point and the key are all unchanged.
+  Any change to any of them is a full check again. The ledger stays read-only and the alert is
+  unchanged; a healthy ledger was already handled this way. (LAG-CLAIMS-READ-108)
+- **A terminal closed right after it starts always reports that it ended.** On a busy machine, a
+  terminal killed before it had printed anything could be left with no end reported at all, so
+  Guppy kept waiting for it until a time limit ran out. The terminal library closes its data pipe
+  one second after the program ends, and under load that could land in the instant between the
+  pipe starting to connect and finishing, which is the one moment nothing was listening for it.
+  Guppy now watches that moment and reports the end itself, once. (PTY-LATE-READY-EXIT-107)
+- **The data-repair notice no longer redraws itself every two seconds.** The notice that warns
+  about a damaged hive file checks for news every two seconds, and it redrew on every check even
+  when there was nothing to show. It now redraws only when the list of problems changes. (This
+  was also one of two late redraws that made the app-shallow-selector test fail now and then on a
+  busy machine; the other was the agent panel's first width measurement, which the test now waits
+  for by name.)
+- **Archiving an agent, and other registry and task saves, are no longer lost.** A save that
+  landed while Guppy was re-reading the same file in the background failed with a Windows
+  "permission denied" and was silently dropped: closing an agent's tab could leave it unarchived,
+  with its mail neither bounced nor set aside. Guppy now replaces the file in a way Windows allows
+  even while it is open (a reader still gets the old file, whole), and if that is not available it
+  stops at once instead of freezing the app for its retries.
+- **Terminals never fall back to an unpatched terminal library.** node-pty ships ready-made Windows
+  binaries beside the ones Guppy builds from its patched source, and it used them without a word
+  whenever the built ones did not load. That would have dropped the protection against killing a
+  program that reused a closed terminal's process id. Guppy now loads the built binaries only and
+  says why if they do not load, and the ready-made Windows ones are no longer packaged. A release
+  build is checked for this: `node tools/patch-node-pty-root-handle.cjs --packaged <app folder>`.
+- **The test runner's start gate never lets one file too many through.** The runner lets only a few
+  test files load at once. On a busy machine a waiting file could clear the wrong start slot: it
+  saw a slot held by a file that had ended, and removed it a moment after another file had taken
+  it. One file more than the limit then loaded at the same time, and a full run could fail on it.
+  A waiting file now clears only the holder it saw, never a newer one.
+  (TEST-GATE-SLOT-TAKEOVER-107)
+
+### Please check (live, on this release)
+
+- **No pauses with a busy floor:** with several agents running and mail flowing, confirm that the
+  window stays responsive (no freezes of half a second or more while mail is delivered).
+- **Mail wakes the agent on its own card:** send a status mail that names a card an agent is
+  working on, and confirm the agent wakes at once instead of up to 30 minutes later.
+- **Archiving sticks:** close an agent's tab, restart Guppy, and confirm the agent stays archived.
+
 ## [1.1.107] — 2026-11-17
 
 **Agent terminals colour what they recognise, and the terminal font is picked in Settings from four bundled faces.**
@@ -2298,7 +2458,7 @@ palace, and starts far fewer processes for agent hooks.** Source `595dd3b5`; rol
   per ~170-byte chunk (a 3.26 MB burst: 20,683 messages → 197). Keystroke echo is still sent
   immediately.
 
-## Fork milestones (1.1.45 – 1.1.107)
+## Fork milestones (1.1.45 – 1.1.108)
 
 > Moved here from the README. This is the shape of the fork line, milestone by milestone; the
 > dated entries above and the [releases page](https://github.com/Prozzta/guppyos/releases) have the detail.
@@ -2515,9 +2675,12 @@ wholesale merges. The shape of the line, as evidence for the three ideas in the 
 - **Terminal kills bound to their own process** (1.1.106) — Guppy holds
   each terminal's process from its start, so no kill can reach a reused process id; the terminal
   font is fixed on Electron 45, and every UI font is bundled.
-- **Terminal colours and fonts in Settings** (1.1.107, the current release) — agent terminals
+- **Terminal colours and fonts in Settings** (1.1.107) — agent terminals
   colour paths (relative ones too), commit IDs, versions and errors without changing the pty
   output, and the terminal font is picked in Settings from four bundled faces.
+- **No pauses from mail and memory on a large hive** (1.1.108, the current release) — mail
+  delivery, the mail ledger and a damaged memory ledger no longer hold the app on a long history,
+  the heavy-job slot reaches the agent it was reserved for, and background saves survive a reader.
 
 Every milestone carries a dated human acceptance and evidence tag in the fork's
 internal mission ledger; this section keeps only the shape.

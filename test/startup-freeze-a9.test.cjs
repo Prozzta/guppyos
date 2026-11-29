@@ -9,8 +9,8 @@ require('./tools/own-job.cjs');
  *  - a key enters only when its claim is acked, and one claims-key-added row is logged per add;
  *  - every registry reader (loadRegistry, loadRegistryShared, the get path's raw text read) and close() save the
  *    acked keys first; without a reader the timer saves them within REGISTRY_SAVE_MS;
- *  - another writer's change is re-read and the unsaved keys are put on top; a failed save drops them and logs
- *    claims-key-save-failed per key, as before.
+ *  - another writer's change is re-read and the unsaved keys are put on top; a failed save keeps them held,
+ *    reports the failure once, and retries until a later publish lands.
  * Temp hives in a jailed HOME only.
  */
 const test = require('node:test');
@@ -121,7 +121,12 @@ test('every registry reader sees an acked key without a flush; the get path flus
   await ok(store.appendRecord('andy', note('y', 'agent.andy.second'), 'endpoint'));
   assert.equal(REG.loadRegistryShared(root).keys['agent.andy.second']?.cardinality, 'single', 'not the stale cached object');
   const rw = fs.readFileSync(path.join(ROOT, 'src/main/claims/readWiring.ts'), 'utf8');
-  assert.match(rw, /flushRegistryWrites\(root\);[^\n]*\n\s*let regText: string \| null; try \{ regText = readFileSync\(registryPath\(root\), 'utf8'\)/);
+  // LAG-SYNC-WRITES-107: get reads the text through registryText, which saves unsaved keys first unless a
+  // write-behind writer holds them (then the text shows them as changed; test/lag-sync-writes-107.test.cjs).
+  assert.match(rw, /const regText = registryText\(root\);/);
+  assert.doesNotMatch(rw, /readFileSync\(registryPath\(root\)/, 'no raw registry read beside it');
+  const reg = fs.readFileSync(path.join(ROOT, 'src/main/claims/registry.ts'), 'utf8');
+  assert.match(reg, /export function registryText\(hiveRoot: string\): string \| null \{\r?\n[^\n]*\r?\n\s*const held = heldKeys\(hiveRoot\);\r?\n\s*if \(!held\) flushRegistryWrites\(hiveRoot\);/);
 });
 
 test('main saves acked keys at quit (after the agent sweep, before exit) and on a hive change', () => {
@@ -194,7 +199,7 @@ test('writer: another writer\'s change is kept and the unsaved keys go on top', 
   assert.deepEqual(fileKeys(root).sort(), ['agent.andy.mine', 'agent.andy.second', 'agent.pam.theirs']);
 });
 
-test('writer: a failed save drops the unsaved keys, logs each, and the key is new again', () => {
+test('writer: a failed save keeps the key held, reports once, and a later flush retries it', () => {
   const root = hive();
   const failed = [];
   const w = new REG.KeyRegistryWriter(root, (keys) => failed.push(...keys));
@@ -205,7 +210,10 @@ test('writer: a failed save drops the unsaved keys, logs each, and the key is ne
   try { w.flush(); } finally { fs.renameSync = real; }
   assert.deepEqual(failed, ['agent.andy.lost']);
   const again = w.check('agent.andy.lost', 'andy', '2026-10-03T10:00:01Z');
-  assert.equal(again.ok && again.added, true);
+  assert.equal(again.ok && again.added, false, 'a failed publish does not make an acked key new again');
+  w.flush();
+  assert.ok(fileKeys(root).includes('agent.andy.lost'), 'the later flush publishes the retained key');
+  assert.ok(REG.loadRegistry(root).keys['agent.andy.lost'], 'a reader sees the writer-published retained key');
 });
 
 test('store: a failed save is logged as claims-key-save-failed with the key', async () => {

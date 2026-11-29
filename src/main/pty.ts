@@ -12,6 +12,7 @@ import { ensureKilled, isAlive, killTreesAsync } from './procKill';
 import { holdRoot, pidIdentity, rootHandoff, type PidIdentity, type RootHold } from './procIdentity';
 import { expandTilde } from './fs';
 import { buildPtyEnv } from './ptyEnv';
+import { DA1_ANSWER, startupHandshake } from './openConsoleHandshake';
 import { createPtyDataBatcher, type PtyDataBatcher } from './ptyDataBatcher';
 import { userShellPathAsync } from './shellEnv';
 import { commandResolver, type CommandResolver, type ResolvedCommand } from './commandResolver';
@@ -115,6 +116,9 @@ interface PtySession {
   holdUsers?: number;
   /** PTY-KILL-PID-IDENTITY (POSIX): the root's start stamp, taken in the spawn's turn. */
   rootId?: PidIdentity;
+  /** PTY-CONHOST-ORPHAN (option A): chunks left in which OpenConsole's start-up DA1 query may
+   *  still come (openConsoleHandshake.ts). 0 = over: the stream passes untouched. */
+  handshakeChunks?: number;
   /** GOD-TERMINAL-CONTROL M1: this incarnation's headless screen (terminalMirror.ts), fed every
    *  accepted chunk. Absent when the mirror is off or could not be made. Dies with the session. */
   mirror?: TerminalMirror;
@@ -159,9 +163,13 @@ interface WindowsTerminalInternals {
   _isReady?: boolean;
   _deferreds?: unknown[];
   _close?: () => void;
-  _agent?: { kill?: () => void; exitCode?: number; _conoutSocketWorker?: ConoutConnectionInternals };
+  _agent?: {
+    kill?: () => void; exitCode?: number; _conoutSocketWorker?: ConoutConnectionInternals;
+    /** The input pipe (net.Socket). node-pty never destroys it: not from its exit path, not from its kill. */
+    _inSocket?: { destroyed?: boolean; destroy?: () => void; on?: (event: 'error', fn: (e: Error & { code?: string }) => void) => unknown };
+  };
   /** The agent's outSocket (net.Socket); `_handle` stays null until its connect() runs. */
-  _socket?: { readable: boolean; _handle?: unknown; destroy?: () => void };
+  _socket?: { readable: boolean; _handle?: unknown; destroy?: () => void; once?: (event: string, fn: () => void) => unknown };
   /** Terminal events ride on the socket; 'exit' is what onExit listens to. */
   emit?: (event: string, ...args: unknown[]) => unknown;
 }
@@ -170,61 +178,78 @@ interface WindowsTerminalInternals {
 interface ConoutConnectionInternals {
   connectSocket?: (socket: unknown) => void;
   _worker?: { terminate?: () => Promise<number> };
+  /** Ends the worker thread 1 s later; a second call does nothing (node-pty's own _isDisposed guard). */
+  dispose?: () => void;
 }
 
-/** Said once: guardLateReady met a node-pty it does not fit. */
-let lateReadyGuardMissingSaid = false;
+/** Said once: releaseExited met a node-pty it does not fit. */
+let releaseExitedMissingSaid = false;
 
 /**
- * PTY-LATE-READY-ENOENT. After an early close the data socket is still unconnected, and node-pty's
- * `_agent.kill()` has started the conout worker's 1 s flush timer, which TERMINATES the worker: the
- * only server of the pipe the socket would connect to. node-pty connects whenever the worker's READY
- * is handled, with no look at that. A READY handled after the terminate (the main thread was busy
- * for that second: both are then due in the same turn) connects to a pipe that no longer exists, and
- * the socket has no error listener yet (node-pty adds its own on 'ready_datapipe'), so the
- * 'connect ENOENT' is thrown outside any caller. And a worker terminated before the pipe came up,
- * READY or not, leaves a terminal that never reports its exit: node-pty reports it from the pipe's
- * close.
+ * PTY-NATURAL-EXIT-NO-KILL-LEAK. Frees what node-pty 1.1.0 keeps for a Windows terminal whose
+ * process is gone: the input socket (node-pty never destroys it, so every ended terminal kept
+ * one open pipe for the life of the app).
  *
- * So, for a terminal closed early with its connect still to come, the terminate is where the pipe's
- * fate is known. If the socket has not started its connect by then, it never will: a later READY
- * connects nothing, the socket is destroyed, and the exit node-pty would have reported from the
- * pipe's close is reported here, once. A socket that did start its connect is left to node-pty
- * (Windows completes a pipe connect inside the call, so that one reaches the still-listening worker).
- * No error is caught or handled anywhere: the connect that would fail is not made.
+ * It does NOT end the conout worker thread (PTY-CONHOST-LEAK-NATIVE). The console host may still
+ * be writing when the exit is reported, and it blocks for ever in a write nobody reads: the
+ * native close of the pseudoconsole then never returns, and the host and one thread stay. The
+ * main thread cannot see that close return. So the patched worker reads the console's output
+ * until the host has closed its end (throwing it away once its reader has gone), and then ends
+ * by itself: tools/node-pty-race-fix-pins.cjs, WORKER_JS_EDITS.
+ *
+ * Called from the terminal's exit, AFTER the exit was reported: by then the data pipe has closed
+ * (that close is what emits the exit), so every byte is out. It names no process: node-pty's own
+ * `_agent.kill()` would sweep the console process list of a pid that is gone and may be reused
+ * (PTY-KILL-PID-IDENTITY), so this calls only the socket's destroy.
+ * Safe to repeat. A terminal without these internals (another node-pty) is left alone, said once.
  */
-function guardLateReady(t: WindowsTerminalInternals): void {
-  const sock = t._socket;
-  const conn = t._agent?._conoutSocketWorker;
-  const worker = conn?._worker;
-  if (!sock || !conn || !worker || typeof conn.connectSocket !== 'function' || typeof worker.terminate !== 'function'
-    || typeof sock.destroy !== 'function' || typeof t.emit !== 'function') {
-    // Another node-pty: the pin test fails. Here the terminal is left as it was before this guard.
-    if (!lateReadyGuardMissingSaid) {
-      lateReadyGuardMissingSaid = true;
-      console.warn('[pty] late-READY guard not installed: this node-pty lacks the conout internals it gates; an early-killed terminal may throw connect ENOENT or report no exit');
+export function releaseExited(proc: pty.IPty, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== 'win32') return false;   // unix terminals have neither
+  const agent = (proc as unknown as WindowsTerminalInternals)._agent;
+  const conout = agent?._conoutSocketWorker;
+  const input = agent?._inSocket;
+  try {
+    if (typeof conout?.dispose !== 'function' || typeof input?.destroy !== 'function') throw new Error('node-pty internals changed');
+    if (!input.destroyed) input.destroy();
+    return true;
+  } catch (e) {
+    if (!releaseExitedMissingSaid) {
+      releaseExitedMissingSaid = true;
+      console.warn(`[pty] an exited terminal keeps its conout worker and input socket: ${e instanceof Error ? e.message : String(e)}`);
     }
-    return;
+    return false;
   }
-  const connect = conn.connectSocket.bind(conn);
-  const terminate = worker.terminate.bind(worker);
-  // Whether the connect was started is remembered here, not read from the socket: a pipe that
-  // connected, drained and closed has no handle again by the time its worker is terminated.
-  let connectStarted = false;
-  let pipeGone = false;
-  conn.connectSocket = (socket: unknown): void => {
-    if (pipeGone) return;
-    connectStarted = true;
-    connect(socket);
-  };
-  worker.terminate = (): Promise<number> => {
-    if (!pipeGone && !connectStarted) {
-      pipeGone = true;
-      sock.destroy!();
-      t.emit!('exit', t._agent?.exitCode);
+}
+
+/** Said once: guardInputErrors met a node-pty it does not fit. */
+let inputGuardMissingSaid = false;
+
+/**
+ * PTY-CONHOST-ORPHAN (option A). node-pty's input pipe has no 'error' listener, so a write that
+ * fails is thrown outside any caller. On the bundled OpenConsole a write that lands while the
+ * console is going away after its client exited fails that way: EAGAIN (measured: 5 of 5 when the
+ * main thread was busy past OpenConsole's 3 s DA1 wait, the root exited meanwhile, and the DA1
+ * answer was written then; the inbox conhost does not fail it). A typed key, a god nudge or the
+ * DA1 answer can be that write. Its bytes have nowhere to go, so the error is only said, once per
+ * terminal. A node-pty without the socket is left as it was, said once.
+ */
+export function guardInputErrors(proc: pty.IPty, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== 'win32') return false;   // unix terminals write to the pty fd, with node-pty's own handler
+  const input = (proc as unknown as WindowsTerminalInternals)._agent?._inSocket;
+  if (typeof input?.on !== 'function') {
+    if (!inputGuardMissingSaid) {
+      inputGuardMissingSaid = true;
+      console.warn('[pty] input-pipe error guard not installed: this node-pty lacks the agent\'s input socket; a failed write may be thrown outside any caller');
     }
-    return terminate();
-  };
+    return false;
+  }
+  let said = false;
+  input.on('error', (e) => {
+    if (said) return;
+    said = true;
+    console.warn(`[pty] a write to terminal ${proc.pid} failed (${e.code ?? e.message}): its console is gone or going; the input is dropped`);
+  });
+  return true;
 }
 
 /**
@@ -236,7 +261,7 @@ function guardLateReady(t: WindowsTerminalInternals): void {
  *
  * This arms ONE terminal: its kill(), while the terminal is not ready yet, runs exactly what the
  * deferred kill would have run (`_close()`, then `_agent.kill()`: ClosePseudoConsole, the console
- * process sweep, the conout worker dispose) at once, and drops the queued deferreds (writes and
+ * process close, the conout worker dispose) at once, and drops the queued deferreds (writes and
  * resizes for a terminal that is going away). Once ready, kill() is node-pty's own, unchanged. A
  * signal argument keeps node-pty's behaviour (it throws on Windows). Windows only; a terminal that
  * lacks these internals (another node-pty version) is left untouched, and the pin test fails.
@@ -249,6 +274,12 @@ function guardLateReady(t: WindowsTerminalInternals): void {
  * caller). So for a socket whose connect is still to come, the flag goes back to readable: the pipe
  * then connects, drains and closes like that of any terminal killed after its pipe came up, and
  * that close is what emits the terminal's exit.
+ *
+ * PTY-LATE-READY-ENOENT's guard (guardLateReady) is retired with PTY-CONHOST-ORPHAN option A: on the
+ * bundled OpenConsole (useConptyDll) the early close neither terminates the conout worker under a
+ * READY still to come nor loses the exit report (measured through PtyManager: READY 1.5 s late, a
+ * 1.3 s busy thread, `_cleanUpProcess` at READY: one exit, the worker ends, nothing thrown, 3 of 3
+ * runs); test/pty-late-ready-enoent.test.cjs pins that behaviour.
  */
 export function armEarlyKill(proc: pty.IPty, platform: NodeJS.Platform = process.platform): boolean {
   const t = proc as unknown as WindowsTerminalInternals & { kill: (signal?: string) => void };
@@ -267,11 +298,7 @@ export function armEarlyKill(proc: pty.IPty, platform: NodeJS.Platform = process
     t._close!();
     t._agent!.kill!();
     // PTY-EARLY-CLOSE-EOF: an unconnected socket must not reach connect() marked unreadable.
-    if (connectPending) {
-      sock.readable = true;
-      // PTY-LATE-READY-ENOENT: and it must not connect once its pipe's server has been terminated.
-      guardLateReady(t);
-    }
+    if (connectPending) sock.readable = true;
   };
   return true;
 }
@@ -299,34 +326,6 @@ export function rootState(proc: pty.IPty): 'running' | 'exited' | 'unknown' {
   const agent = (proc as unknown as { _agent?: { _useConpty?: unknown; _exitCode?: unknown; _$onProcessExit?: unknown } })._agent;
   if (!agent || agent._useConpty !== true || typeof agent._$onProcessExit !== 'function') return 'unknown';
   return agent._exitCode === undefined ? 'running' : 'exited';
-}
-
-/**
- * PTY-HOLD-NODEPTY-HANDOFF. node-pty's kill() of a ConPTY terminal does not end with the call: it
- * forks a helper that lists the console processes OF THE ROOT'S PID, and when the list arrives it
- * calls process.kill on each entry. That runs after kill() returned (a process start later, 5 s at
- * node-pty's own bound), and on a root that is already dead it names a pid that is the root's only
- * while something reserves it. This watches the one kill() about to be made: started() gives the
- * promise of that list when the kill asked for it, null when it did not (no ConPTY sweep, another
- * node-pty, or a kill node-pty deferred because the terminal was not ready and not armed).
- *
- * The caller chains on it AFTER kill() returned. node-pty chained its kills on the same promise
- * inside kill(), and reactions of one promise run in the order they were added, so the caller's
- * runs when the kills are done: tied to the sweep itself, no delay involved.
- */
-export function watchKillSweep(proc: pty.IPty): { started: () => Promise<unknown> | null } {
-  const agent = (proc as unknown as { _agent?: { _getConsoleProcessList?: unknown } })._agent;
-  const list = agent?._getConsoleProcessList;
-  let sweep: Promise<unknown> | null = null;
-  let watching = true;
-  if (agent && typeof list === 'function') {
-    agent._getConsoleProcessList = function consoleProcessList(this: unknown, ...a: unknown[]): unknown {
-      const p: unknown = (list as (...x: unknown[]) => unknown).apply(this, a);
-      if (watching && p instanceof Promise) sweep = p;
-      return p;
-    };
-  }
-  return { started: () => { watching = false; return sweep; } };
 }
 
 /**
@@ -441,6 +440,14 @@ export interface NpmShimTarget {
  *  not seen) resolves to null and falls back to the cmd.exe path — never worse
  *  than today's behaviour. */
 const SHIM_INTERPRETERS = new Set(['node', 'bun', 'deno']);
+/** The cmd.exe command line for a Windows `shellScript` spawn (the missing-CLI installer).
+ *  BARE-SPAWN-CWD-HIJACK-108: it runs in the agent's workspace, and cmd looks for a bare `npm`
+ *  in its current directory before PATH, so an npm.bat there would run. Setting
+ *  NoDefaultCurrentDirectoryInExePath=1 first makes cmd, and every child it starts (npm.cmd's
+ *  own cmd included), skip the current directory. The packaged app does not set it. */
+export function winShellScriptArgs(script: string): string {
+  return `/d /s /c "set NoDefaultCurrentDirectoryInExePath=1& ${script}"`;
+}
 /** PROBE-REISSUE (B): how much raw output each PTY keeps for a diagnostic tail line. */
 export const PTY_TAIL_CHARS = 4096;
 /** The shim's target must look like a JS entry point. A shim that points at
@@ -711,17 +718,11 @@ export class PtyManager {
   private closePty(s: PtySession): void {
     if (s.ptyClosed) return;
     s.ptyClosed = true;
-    const sweep = watchKillSweep(s.proc);
     try { s.proc.kill(); } catch { /* already gone */ }
-    // node-pty's own kill names the root by pid once more, later (watchKillSweep). That sweep is
-    // one more user of the hold, until it has ended: the pid stays the root's for as long.
-    // What is left: a terminal with no hold at all (no handoff, and its root died before the open
-    // by pid, or no addon) has nothing to keep, and its sweep names a pid nobody reserves.
-    const pending = sweep.started();
-    if (!pending) return;
-    s.holdUsers = (s.holdUsers ?? 0) + 1;
-    const done = (): void => this.dropHold(s);
-    pending.then(done, done);
+    // PTY-HOLD-NODEPTY-HANDOFF's sweep watch is retired with PTY-CONHOST-ORPHAN option A: on the
+    // bundled OpenConsole node-pty's kill ends the root by handle and lists no console processes,
+    // so nothing names the root's pid after this close (measured: 0 lists, 0 by-pid kills in 7
+    // scenarios; test/pty-kill-pid-identity.test.cjs pins it).
   }
 
   /** Register the natural-exit teardown callback. Invoked from inside node-pty's
@@ -1091,7 +1092,7 @@ export class PtyManager {
         // script is one argv element, so no shell-quoting is needed here.
         if (isWin) {
           file = process.env.ComSpec || 'cmd.exe';
-          spawnArgs = `/d /s /c "${opts.shellScript}"`;
+          spawnArgs = winShellScriptArgs(opts.shellScript);
         } else {
           file = process.env.SHELL || '/bin/sh';
           spawnArgs = ['-lc', opts.shellScript];
@@ -1155,7 +1156,10 @@ export class PtyManager {
         // Inherited env minus the parent Claude session's identity markers,
         // then the app's defaults and locale, then per-agent values — see
         // ptyEnv.ts for why the strip exists and why it is prefix-based.
-        env: buildPtyEnv(process.env, userPath, opts.env, process.platform, opts.pathPrepend, opts.nodeRequire)
+        env: buildPtyEnv(process.env, userPath, opts.env, process.platform, opts.pathPrepend, opts.nodeRequire),
+        // PTY-CONHOST-ORPHAN-OWNER-DEATH (option A): the bundled OpenConsole, staged by
+        // tools/stage-node-pty-openconsole.cjs. The inbox conhost parks forever when its owner dies.
+        useConptyDll: process.platform === 'win32'
       });
       // PTY-EARLY-KILL-LEAK: a kill before the first output must close the pseudoconsole now.
       armEarlyKill(proc);
@@ -1163,6 +1167,8 @@ export class PtyManager {
       // else can run: a handle of our own on Windows (node-pty's own, handed over:
       // PTY-HOLD-NODEPTY-HANDOFF), the start stamp elsewhere.
       const hold = holdRoot(proc.pid, process.platform, rootHandoff(proc));
+      // PTY-CONHOST-ORPHAN (option A): a write that fails is said, not thrown outside any caller.
+      guardInputErrors(proc);
       const rootId = process.platform === 'win32' ? undefined : pidIdentity(proc.pid);
 
       // Capture THIS session object so the proc's callbacks can tell whether the
@@ -1186,7 +1192,8 @@ export class PtyManager {
         incarnation: (incarnationSeq += 1),
         spawnedAt: Date.now(),
         hold,
-        rootId
+        rootId,
+        handshakeChunks: process.platform === 'win32' ? 8 : 0
       };
       // Route to the session's owner window (multi-window owner routing), read at SEND
       // time. Batched: one IPC message per burst, not per ~170-byte conpty chunk.
@@ -1201,22 +1208,39 @@ export class PtyManager {
       if (replaced && replaced !== session) { replaced.mirror?.dispose(); replaced.mirror = undefined; }
       this.sessions.set(opts.id, session);
 
-      proc.onData((data) => this.deliverData(opts.id, session, data));
+      proc.onData((data) => {
+        // PTY-CONHOST-ORPHAN (option A): main answers OpenConsole's start-up DA1 for every PTY, and
+        // takes it out of the stream so the renderer never answers it too (openConsoleHandshake.ts).
+        if (session.handshakeChunks) {
+          const step = startupHandshake(data);
+          session.handshakeChunks = step.pending ? session.handshakeChunks - 1 : 0;
+          if (step.answer) { try { proc.write(DA1_ANSWER); } catch { /* the PTY is going */ } }
+          if (!step.data) return;
+          data = step.data;
+        }
+        this.deliverData(opts.id, session, data);
+      });
       if (this.startupHooks) { try { this.startupHook()?.spawned(opts.id); } catch { /* best-effort */ } }
       proc.onExit(({ exitCode, signal }) => {
-        // PTY-KILL-PID-IDENTITY: the root is gone. Unless a kill may still name the pid (it
-        // releases the hold itself when it is done), stop reserving it.
-        if (!session.holdUsers) session.hold?.release();
-        // Stale exit from a process whose id was reclaimed (kill()+respawn) — do
-        // NOT touch the live session or tell the renderer the new pty died.
-        if (this.sessions.get(opts.id) !== session) return;
-        session.out?.flush(); // every byte before the exit notice, as before batching
-        this.safeSend(`pty:exit:${opts.id}`, { exitCode, signal }, session.owner);
-        this.reportEnd(opts.id, session, exitCode, signal);   // ZERO-TOKEN-LIVENESS: before the session goes
-        this.sessions.delete(opts.id);
-        // Natural exit must run the same lifecycle teardown as an explicit kill.
-        // Guarded so a teardown error can never crash node-pty's exit callback.
-        try { this.exitHandler?.(opts.id, exitCode); } catch { /* never throw out of onExit */ }
+        try {
+          // PTY-KILL-PID-IDENTITY: the root is gone. Unless a kill may still name the pid (it
+          // releases the hold itself when it is done), stop reserving it.
+          if (!session.holdUsers) session.hold?.release();
+          // Stale exit from a process whose id was reclaimed (kill()+respawn) — do
+          // NOT touch the live session or tell the renderer the new pty died.
+          if (this.sessions.get(opts.id) !== session) return;
+          session.out?.flush(); // every byte before the exit notice, as before batching
+          this.safeSend(`pty:exit:${opts.id}`, { exitCode, signal }, session.owner);
+          this.reportEnd(opts.id, session, exitCode, signal);   // ZERO-TOKEN-LIVENESS: before the session goes
+          this.sessions.delete(opts.id);
+          // Natural exit must run the same lifecycle teardown as an explicit kill.
+          // Guarded so a teardown error can never crash node-pty's exit callback.
+          try { this.exitHandler?.(opts.id, exitCode); } catch { /* never throw out of onExit */ }
+        } finally {
+          // PTY-NATURAL-EXIT-NO-KILL-LEAK: last, once the exit is reported, and on the stale branch
+          // too: that is the exit of a KILLED terminal, whose input socket node-pty also keeps.
+          releaseExited(proc);
+        }
       });
 
       return { ok: true };

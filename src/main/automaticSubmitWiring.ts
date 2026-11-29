@@ -24,6 +24,8 @@ export interface OwnerPty {
   godInputGeneration?(id: string): number | undefined;
   godEnterAt?(id: string): number | undefined;
   lastHumanInputAt(id: string): number | undefined;
+  /** HELD-WAKE-ECHO-LAG-RELEASE: optional so a PTY without it skips the echo check. */
+  lastOutputAt?(id: string): number | undefined;
   hasOutput(id: string): boolean | undefined;
   inputState(id: string): TerminalInputState | undefined;
   promptState(id: string): TerminalPromptState | undefined;
@@ -58,6 +60,8 @@ export interface OwnerWiring {
   onScreenGuard?: OwnerDeps['onScreenGuard'];
   /** DWIGHT-INPUT-DEAD-179 F2: a startup reading's verdict, once per incarnation and reason. */
   onStartupReading?: OwnerDeps['onStartupReading'];
+  /** WAKE-CODEX-MODAL-PROMPT-BLOCKS-108: the popup each Codex startup reading saw, or none. */
+  onStartupPopup?: OwnerDeps['onStartupPopup'];
   /** DWIGHT-INPUT-DEAD-179 F4: Codex applied this PTY's thread settings after its spawn. */
   threadConfigured?: OwnerDeps['threadConfigured'];
   /** DWIGHT-HELD-INTERFERED fix 4: every INTERFERED hold, with the last screen facts seen. */
@@ -106,6 +110,7 @@ export function buildOwnerDeps(w: OwnerWiring): OwnerDeps {
     godGeneration: (ptyId) => w.pty.godInputGeneration?.(ptyId),
     godEnterAt: (ptyId) => w.pty.godEnterAt?.(ptyId),
     lastHumanInputAt: (ptyId) => w.pty.lastHumanInputAt(ptyId),
+    lastOutputAt: (ptyId) => w.pty.lastOutputAt?.(ptyId),
     // THE OWNER'S ONLY WRITE. Declared PROGRAMMATIC, so it can never advance the human
     // generation — the owner must not be able to interfere with itself.
     write: (ptyId, data) => w.pty.write(ptyId, data, 'PROGRAMMATIC'),
@@ -167,6 +172,7 @@ export function buildOwnerDeps(w: OwnerWiring): OwnerDeps {
     homeDir: w.homeDir,
     onScreenGuard: w.onScreenGuard,
     onStartupReading: w.onStartupReading,
+    onStartupPopup: w.onStartupPopup,
     threadConfigured: w.threadConfigured,
     onInterfered: w.onInterfered,
     bootReady: w.bootReady,

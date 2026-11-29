@@ -4,9 +4,12 @@
 // and after-hooks), so a file that makes folders in helpers and module scope cannot forget one.
 // A folder still in use then (a child left running, a file left open) stays, and run-tests names
 // it (TEMP LEAK).
-const fs = require('node:fs');
+// Under Electron `fs` shows a *.asar as a folder and cannot remove one (EPERM), so a temp folder
+// that holds an archive would stay. The unpatched fs removes it as the file it is.
+const fs = process.versions.electron ? require('original-fs') : require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { rmTree } = require('./rm-tree.cjs');
 
 const made = [];
 
@@ -16,7 +19,7 @@ const made = [];
  * a child that is still exiting. The wait is async: a sync wait (rmSync's own retries) blocks the
  * very event loop that would close this process's handle. True when it is gone.
  */
-async function removeDir(dir, { budgetMs = 30_000, rm = (d) => fs.rmSync(d, { recursive: true, force: true }), now = Date.now,
+async function removeDir(dir, { budgetMs = 30_000, rm = rmTree, now = Date.now,
   pause = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   const end = now() + budgetMs;
   for (;;) {
@@ -27,7 +30,7 @@ async function removeDir(dir, { budgetMs = 30_000, rm = (d) => fs.rmSync(d, { re
 
 function removeAll() {
   for (const d of made.splice(0)) {
-    try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* run-tests names it */ }
+    try { rmTree(d, { maxRetries: 5, retryDelay: 100 }); } catch { /* run-tests names it */ }
   }
 }
 

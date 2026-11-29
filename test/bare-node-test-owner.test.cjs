@@ -25,8 +25,10 @@ require('./tools/mutant-runner-helper.cjs').gate(__filename);
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { nodeEnv } = require('./tools/node-env.cjs');
 const { spawn, spawnSync } = require('node:child_process');
 const R = require('./tools/run-tests.cjs');
 const own = require('./tools/own-procs.cjs');
@@ -108,20 +110,28 @@ test('this process is owned either way: under the runner the preload joined and 
 // ── LIVE: a bare node --test of a file that spawns and fails ───────────────────────────────────
 
 // The fixture: one test that spawns a detached node (libuv puts a non-detached child in node's own
-// job; a detached one escapes it, the orphan shape) and a cmd -> ping, writes {detached, cmd, bornMs},
-// then fails (FAIL) or hangs (HANG, for the hard kill of its node parent).
-const fixture = (helperLine, mode) => `'use strict';
+// job; a detached one escapes it, the orphan shape) and a cmd -> ping. The detached child reports
+// its own pid + birth time over IPC before the fixture can fail. This observer changes only stdio;
+// detached and the fixture's process-tree/job placement are otherwise unchanged.
+const fixture = (helperLine, mode, disconnect = true) => `'use strict';
 ${helperLine}
 const test = require('node:test');
-const fs = require('node:fs');
+const net = require('node:net');
 const { spawn } = require('node:child_process');
 test('spawns, then ${mode}', async () => {
-  const d = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore', windowsHide: true });
+  const d = spawn(process.execPath, ['-e', "process.send({ type: 'ready', pid: process.pid, bornMs: Date.now() }); setInterval(() => {}, 1000)"], { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
   d.unref();
   const c = spawn('cmd.exe', ['/d', '/c', 'ping -n 90 127.0.0.1 > nul'], { stdio: 'ignore', windowsHide: true });
   c.unref();
-  fs.writeFileSync(process.env.BNTO_PIDS, JSON.stringify({ detached: d.pid, cmd: c.pid, bornMs: Date.now() }));
-  ${mode === 'HANG' ? 'setInterval(() => {}, 1000); await new Promise(() => {});' : "throw new Error('the test fails, its children still running');"}
+  const ready = await new Promise((resolve, reject) => {
+    d.once('message', (message) => { ${disconnect ? 'd.disconnect(); ' : ''}resolve(message); });
+    d.once('error', reject);
+  });
+  const observer = JSON.parse(process.env.BNTO_OBSERVER);
+  const socket = net.createConnection({ host: '127.0.0.1', port: observer.port });
+  await new Promise((resolve, reject) => { socket.once('connect', resolve); socket.once('error', reject); });
+  socket.write(JSON.stringify({ token: observer.token, detached: ready.pid, detachedBornMs: ready.bornMs, cmd: c.pid, cmdBornMs: Date.now(), connected: d.connected }) + '\\n');
+  ${mode === 'HANG' ? 'setInterval(() => {}, 1000); await new Promise(() => {});' : "await new Promise((resolve) => socket.once('data', resolve)); socket.end(); throw new Error('the test fails, its children still running');"}
 });
 `;
 const req = (file) => `require(${JSON.stringify(file.split(path.sep).join('/'))});`;
@@ -130,8 +140,10 @@ const req = (file) => `require(${JSON.stringify(file.split(path.sep).join('/'))}
 function bareEnv(extra) {
   const env = { ...process.env };
   for (const k of ['NODE_OPTIONS', 'GUPPY_FILE_JOB_EXE', 'GUPPY_FILE_JOB_OPT', 'GUPPY_FILE_JOB_PID', 'NODE_TEST_CONTEXT']) delete env[k];
-  return Object.assign(env, extra);
+  return nodeEnv(Object.assign(env, extra));
 }
+// Under the Electron leg the node --test parent and the fixture subprocess are electron.exe, not node.exe.
+const isNodeExe = (row) => !!row && String(row.name).toLowerCase() === path.basename(process.execPath).toLowerCase();
 const rowOf = (pid, bornMs) => { const r = own.lookupPids([pid])[0]; return r && Math.abs(r.created - bornMs) <= own.BIRTH_SLACK_MS ? r : undefined; };
 const until = async (what, ok, ms = 30_000) => {
   const t0 = Date.now(); let last = null;
@@ -141,11 +153,10 @@ const until = async (what, ok, ms = 30_000) => {
     await new Promise((r) => setTimeout(r, 100));
   }
 };
-const readPids = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
 /** The children the fixture reported, as rows now (pid + birth), and the ping under cmd. */
 function childRows(pids) {
-  const d = rowOf(pids.detached, pids.bornMs);
-  const c = rowOf(pids.cmd, pids.bornMs);
+  const d = rowOf(pids.detached, pids.detachedBornMs);
+  const c = rowOf(pids.cmd, pids.cmdBornMs);
   const ping = c ? own.childrenOf(own.processTable(`ParentProcessId = ${c.pid}`), c).find((r) => /^ping/i.test(r.name)) : undefined;
   return { detached: d, cmd: c, ping };
 }
@@ -158,26 +169,155 @@ const rmDir = (dir) => fs.rmSync(dir, { recursive: true, force: true, maxRetries
 /** Kill what is left of the fixture's children (and the node parent), each verified by pid + CreationDate. */
 function sweep(rows) { return own.killVerified(rows.filter(Boolean), {}); }
 
-async function bareRun(dir, name, helperLine, { mode = 'FAIL', env: extra = {} } = {}) {
-  const file = path.join(dir, `${name}.test.cjs`);
-  fs.writeFileSync(file, fixture(helperLine, mode));
-  const pidsFile = path.join(dir, `${name}.pids.json`);
-  const env = bareEnv({ BNTO_PIDS: pidsFile, ...extra });
-  if (mode === 'FAIL') {
-    const r = spawnSync(process.execPath, ['--test', file], { cwd: os.tmpdir(), env, encoding: 'utf8', windowsHide: true, timeout: 180_000 });
-    const pids = readPids(pidsFile);
-    assert.ok(pids, `${name}: the fixture spawned and wrote its pids (exit ${r.status}, stderr ${JSON.stringify((r.stderr || '').slice(-400))})`);
-    assert.equal(r.status, 1, `${name}: the bare node --test failed, as the fixture's test does`);
-    return { pids, stderr: r.stderr || '', stdout: r.stdout || '' };
-  }
-  // HANG: node --test runs on; hand back the parent to kill
-  const p = spawn(process.execPath, ['--test', file], { cwd: os.tmpdir(), env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-  const parentBornMs = Date.now();
-  let errText = ''; p.stderr.setEncoding('utf8'); p.stderr.on('data', (d) => { errText += d; }); p.stdout.setEncoding('utf8'); p.stdout.on('data', (d) => { errText += d; });
-  let exit = null; p.once('exit', (code, signal) => { exit = { code, signal }; });
-  const pids = await until('fixture pids', () => readPids(pidsFile) || (exit && assert.fail(`node --test exited early: ${JSON.stringify(exit)} ${errText.slice(-300)}`)), 120_000);
-  return { pids, parent: { pid: p.pid, bornMs: parentBornMs }, stderr: () => errText, exited: () => exit };
+async function openObserver() {
+  const token = `${process.pid}-${Date.now()}-${Math.random()}`;
+  let resolveReady, rejectReady, observed = false;
+  const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+  const server = net.createServer((socket) => {
+    let text = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk) => {
+      text += chunk;
+      const end = text.indexOf('\n');
+      if (end < 0 || observed) return;
+      try {
+        const pids = JSON.parse(text.slice(0, end));
+        if (pids.token !== token) throw new Error('wrong observer token');
+        observed = true;
+        resolveReady({ socket, pids });
+      } catch (e) { rejectReady(e); socket.destroy(); }
+    });
+    socket.once('error', rejectReady);
+  });
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  return {
+    env: { BNTO_OBSERVER: JSON.stringify({ port: server.address().port, token }) },
+    ready,
+    close: () => server.close(),
+    listening: () => server.listening,
+    fail: rejectReady,
+  };
 }
+
+async function observeProcess(p, observer, name, { hold = false, parent, doneMs = 180_000, onSeen } = {}) {
+  let errText = ''; let outText = ''; let exit = null;
+  p.stderr.setEncoding('utf8'); p.stderr.on('data', (d) => { errText += d; });
+  p.stdout.setEncoding('utf8'); p.stdout.on('data', (d) => { outText += d; });
+  const done = new Promise((resolve) => p.once('exit', (code, signal) => { exit = { code, signal }; resolve(exit); }));
+  p.once('error', observer.fail);
+  done.then(() => { observer.close(); observer.fail(new Error(`${name}: test process exited before fixture observation: ${JSON.stringify(exit)} ${errText.slice(-300)}`)); });
+  const readyMs = hold ? 30_000 : 180_000;
+  let readyTimer;
+  const readyTimeout = new Promise((_, reject) => {
+    readyTimer = setTimeout(() => {
+      observer.close();
+      if (parent) own.killVerified([parent], {});
+      reject(new Error(name + ': fixture observation did not arrive within ' + readyMs + ' ms'));
+    }, readyMs);
+  });
+  let seen;
+  try { seen = await Promise.race([observer.ready, readyTimeout]); } finally { clearTimeout(readyTimer); }
+  if (onSeen) onSeen(seen); // the caller's cleanup knows the fixture's children from here on, whatever throws next
+  const rows = own.lookupPids([seen.pids.detached, seen.pids.cmd]);
+  const detached = rows.find((row) => row.pid === seen.pids.detached);
+  const cmd = rows.find((row) => row.pid === seen.pids.cmd);
+  assert.ok(detached && cmd, name + ': observer must find both fixture children alive before judging their deaths: ' + JSON.stringify(rows));
+  seen.pids.detachedBornMs = detached.created;
+  seen.pids.cmdBornMs = cmd.created;
+  let released = false;
+  const times = { observed: Date.now() }; // diagnostics only: a survivor's death window, read in the mutant cell's message
+  const release = async () => {
+    if (!released) { released = true; times.released = Date.now(); seen.socket.write('release\n'); seen.socket.end(); }
+    let doneTimer;
+    const doneTimeout = new Promise((_, reject) => {
+      doneTimer = setTimeout(() => {
+        // evidence BEFORE the kill: the fixture subprocess (node --test's child running the file) is still alive and
+        // the detached child's channel was still connected when the fixture REPORTED it (not re-read at the bound)
+        const fixtureRows = parent ? own.treeOf(own.processTable(), parent) : [];
+        const err = new Error(name + ': fixture did not exit within ' + doneMs + ' ms after release');
+        err.pids = seen.pids;
+        err.parent = parent;
+        err.fixtureRows = fixtureRows;
+        err.fixtureAlive = fixtureRows.some(isNodeExe);
+        err.channelConnected = seen.pids.connected === true;
+        if (parent) own.killVerified([parent], {});
+        reject(err);
+      }, doneMs);
+    });
+    try { const ended = await Promise.race([done, doneTimeout]); times.done = Date.now(); return ended; } finally { clearTimeout(doneTimer); }
+  };
+  return { pids: seen.pids, times, stderr: () => errText, stdout: () => outText, exited: () => exit, release, done, hold };
+}
+
+/**
+ * FLAKE-BARE-OWNER-CIM-LOOKUP-TIMEOUT-108: a throw anywhere between the spawn and the end of the run (a failed
+ * process lookup at the first alive-check, an assert) used to leave the observer's server listening and the bare
+ * `node --test` child blocked on its release, which never came: the file's event loop stayed alive until the
+ * runner's 30-minute watchdog. Now ANY throw abandons the run first: observer closed, socket destroyed, the
+ * fixture's children and the bare parent killed (verified by pid + CreationDate where the lookup still works,
+ * and the child handle we hold otherwise), then the original error is rethrown unchanged.
+ */
+function abandonRun({ p, observer, seen, parent }) {
+  try { observer.close(); } catch { /* already closed */ }
+  try { if (seen && seen.socket) seen.socket.destroy(); } catch { /* already gone */ }
+  try {
+    const rows = seen ? Object.values(childRows(seen.pids)) : [];
+    sweep([...rows, parent].filter(Boolean));
+  } catch { /* the lookup may be what failed; the handle kill below needs no lookup */ }
+  try { if (p.exitCode === null) p.kill(); } catch { /* exited */ }
+}
+
+async function bareRun(dir, name, helperLine, { mode = 'FAIL', env: extra = {}, disconnect = true, doneMs, onSeen } = {}) {
+  const file = path.join(dir, `${name}.test.cjs`);
+  fs.writeFileSync(file, fixture(helperLine, mode, disconnect));
+  const observer = await openObserver();
+  const env = bareEnv({ ...observer.env, ...extra });
+  let p = null; let parent = null; let seen = null;
+  try {
+    p = spawn(process.execPath, ['--test', file], { cwd: os.tmpdir(), env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    parent = await until('bare node parent', () => {
+      const row = own.lookupPids([p.pid])[0];
+      return isNodeExe(row) ? row : null;
+    }, 30_000);
+    const watched = await observeProcess(p, observer, name, { hold: mode === 'HANG', parent, doneMs, onSeen: (x) => { seen = x; if (onSeen) onSeen({ pids: x.pids, parent, observer, p, socket: x.socket }); } });
+    assert.equal(watched.pids.connected, !disconnect, `${name}: the fixture reports its detached child's channel ${disconnect ? 'closed' : 'still open'}`);
+    const result = { ...watched, parent: { pid: parent.pid, bornMs: parent.created } };
+    if (mode === 'HANG') return result;
+    const ended = await result.release();
+    assert.equal(ended.code, 1, `${name}: the bare test fails, as the fixture's test does`);
+    return { ...result, stderr: result.stderr(), stdout: result.stdout() };
+  } catch (e) {
+    // HANG runs are returned to a caller that releases and kills them itself; only a throw reaches here
+    abandonRun({ p: p || { exitCode: 0, kill() {} }, observer, seen, parent });
+    throw e;
+  }
+}
+
+test('LIVE: the observer disconnect is required for a released failing fixture to exit', LIVE, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bnto-'));
+  let err = null;
+  try {
+    await bareRun(dir, 'disconnect-mutant', req(HELPER), { disconnect: false, doneMs: 5_000 }).then(
+      () => assert.fail('the mutant fixture exited although its detached child still held the channel'),
+      (e) => { err = e; },
+    );
+    assert.match(String(err && err.message), /did not exit within 5000 ms after release/);
+    // not just a clock: the fixture subprocess was still alive and the detached child's channel still open
+    assert.equal(err.channelConnected, true, 'the detached child held its IPC channel when the fixture reported it');
+    assert.equal(err.fixtureAlive, true, 'the fixture subprocess was still alive 5 s after release');
+  } finally {
+    if (err && err.pids) {
+      // identity-safe: every row carries the birth it was captured with (pid + CreationDate), never a pid looked up now
+      const rows = childRows(err.pids);
+      const mine = [rows.detached, rows.cmd, rows.ping, ...(err.fixtureRows || [])].filter(Boolean);
+      sweep(mine);
+      if (err.parent) sweep([rowOf(err.parent.pid, err.parent.created)]);
+      const everyone = [...mine, err.parent].filter(Boolean);
+      await until('mutant leftovers swept', () => everyone.every((r) => !rowOf(r.pid, r.created)), 20_000);
+    }
+    rmDir(dir);
+  }
+});
 
 test('LIVE: with the helper, a bare node --test of a failing, spawning file leaves no child behind (control without it: the detached node lives on)', LIVE, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bnto-'));
@@ -200,7 +340,7 @@ test('LIVE: with the helper, a bare node --test of a failing, spawning file leav
     const swept = sweep([left.detached, left.cmd, left.ping]);
     assert.ok(swept.killed.length >= 1, 'the control\'s orphan is killed, verified by pid + CreationDate');
     assert.equal(swept.skipped.length, 0, 'nothing of ours changed identity');
-    await until('control swept', () => !rowOf(bare.pids.detached, bare.pids.bornMs), 20_000);
+    await until('control swept', () => !rowOf(bare.pids.detached, bare.pids.detachedBornMs), 20_000);
   } finally {
     sweep(leftovers);
     rmDir(dir);
@@ -255,7 +395,7 @@ test('LIVE: a hard kill of the bare node --test parent takes the file\'s childre
     assert.ok(before.detached && before.cmd, `the fixture's children are up: ${JSON.stringify(run.pids)}; rows now ${JSON.stringify(own.lookupPids([run.pids.detached, run.pids.cmd]))}; parent ${JSON.stringify(own.lookupPids([run.parent.pid]))} born ${run.parent.bornMs}; ${diag()}`);
     // the node parent, verified by pid + CreationDate before Stop-Process -Force (own-procs checks again)
     const parent = rowOf(run.parent.pid, run.parent.bornMs);
-    assert.ok(parent && /^node/i.test(parent.name), `the node --test parent ${run.parent.pid} is ours (${parent && parent.name})`);
+    assert.ok(parent && isNodeExe(parent), `the node --test parent ${run.parent.pid} is ours (${parent && parent.name})`);
     const k = own.killVerified([parent], {});
     assert.deepEqual(k.skipped, [], 'the parent still had our name and birth');
     await until('parent gone', () => run.exited() || !rowOf(run.parent.pid, run.parent.bornMs), 30_000);
@@ -309,6 +449,7 @@ test('LIVE file-job-preload.cjs: a successful join is marked with the file\'s ow
 });
 
 // ── mutants of the helper: each one lets the orphan live, and the dead-child check catches it ──
+// node --test observer handshake coverage remains test-only.
 
 const MUTANTS = [
   ['never joins (platform check always true)', "if (platform !== 'win32') return", 'if (true) return'],
@@ -327,18 +468,63 @@ test('LIVE: mutants of own-job.cjs are caught: without a real join the detached 
   try {
     for (const [i, [name, from, to, env = {}]] of MUTANTS.entries()) {
       assert.equal(src.split(from).length, 2, `mutant "${name}": anchor found once`);
-      const mutated = src.replace(from, to).replace("require('./run-tests.cjs')", `require(${JSON.stringify(RUNNER.split(path.sep).join('/'))})`);
+      // RUNNER-NOCOLOR-FORCECOLOR-STDERR: own-job also requires ./colour-env.cjs; the temp copy gets it by absolute path too.
+      const abs = (f) => `require(${JSON.stringify(path.join(__dirname, 'tools', f).split(path.sep).join('/'))})`;
+      assert.equal(src.split("require('./colour-env.cjs')").length, 2, 'own-job requires ./colour-env.cjs once');
+      const mutated = src.replace(from, to).replace("require('./run-tests.cjs')", abs('run-tests.cjs')).replace("require('./colour-env.cjs')", abs('colour-env.cjs'));
       const mfile = path.join(dir, `own-job-m${i}.cjs`);
       fs.writeFileSync(mfile, mutated);
       const r = await bareRun(dir, `mutant${i}`, req(mfile), { env });
+      const checkedFrom = Date.now();
       const now = childRows(r.pids);
       leftovers.push(now.detached, now.cmd, now.ping);
-      if (!now.detached) survivors.push(name);
+      // The observer saw this node alive before the release and took its CIM creation time as the birth, so a missing
+      // row here means it DIED (or its pid was recycled) between the observation and this check. Say which, and how.
+      if (!now.detached) {
+        const rowNow = own.lookupPids([r.pids.detached, r.pids.cmd, r.parent.pid]);
+        const show = (pid) => { const x = rowNow.find((q) => q.pid === pid); return x ? `row present, created ${x.created}${x.created === (pid === r.pids.detached ? r.pids.detachedBornMs : pid === r.pids.cmd ? r.pids.cmdBornMs : r.parent.bornMs) ? ' (same process)' : ' (a DIFFERENT process: pid recycled)'}` : 'no row (gone)'; };
+        survivors.push(`${name}: detached ${r.pids.detached} observed alive at created ${r.pids.detachedBornMs}, now ${show(r.pids.detached)}; cmd ${show(r.pids.cmd)}; bare parent ${show(r.parent.pid)}; re-checked ${Date.now() - checkedFrom} ms after the run returned; window, ms since the observation (alive): release written +${r.times.released - r.times.observed}, fixture done +${r.times.done - r.times.observed}, first lookup +${checkedFrom - r.times.observed}`);
+      }
       sweep([now.detached, now.cmd, now.ping]);
     }
     assert.deepEqual(survivors, [], 'every mutant is killed (its orphan is seen alive)');
   } finally {
     sweep(leftovers);
+    rmDir(dir);
+  }
+});
+
+test('LIVE: a failed process lookup while observing ends the run at once and leaves nothing running (FLAKE-BARE-OWNER-CIM-LOOKUP-TIMEOUT-108)', LIVE, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bnto-'));
+  const realLookup = own.lookupPids;
+  const kept = {};
+  let injected = false;
+  // the FIRST alive-check after the observer saw the fixture (observeProcess: lookupPids([detached, cmd])) fails, as in e4ffb9a7's :436 red
+  own.lookupPids = (pids) => {
+    if (!injected && pids.length === 2 && kept.pids && pids[0] === kept.pids.detached) { injected = true; throw new Error('injected: the CIM lookup failed'); }
+    return realLookup(pids);
+  };
+  try {
+    let err = null;
+    await bareRun(dir, 'lookup-fails', req(HELPER), { onSeen: (x) => { Object.assign(kept, x); } }).then(
+      () => assert.fail('the injected lookup failure must surface'),
+      (e) => { err = e; },
+    );
+    assert.equal(err && err.message, 'injected: the CIM lookup failed', 'the ORIGINAL error is rethrown, unchanged');
+    assert.equal(injected, true);
+    // everything the failed run left must be GONE within 10 s (red-before: before the fix the server listened and the fixture waited for ever)
+    await until('the abandoned run is gone', () => !kept.observer.listening()
+      && (kept.p.exitCode !== null || kept.p.signalCode !== null) // a killed child on win32 has signalCode SIGTERM, exitCode null
+      && !realLookup([kept.parent.pid]).some((r) => Math.abs(r.created - kept.parent.created) <= own.BIRTH_SLACK_MS)
+      && !Object.values(childRows(kept.pids)).some(Boolean), 10_000);
+  } finally {
+    own.lookupPids = realLookup;
+    // END the run whatever the assertion said: under a regression (no abandon) the observer still listens and the
+    // bare parent waits for a release that never comes, which hung the whole file to the 30-minute watchdog
+    try { if (kept.observer) kept.observer.close(); } catch { /* closed */ }
+    try { if (kept.socket) kept.socket.destroy(); } catch { /* already gone */ }
+    try { if (kept.p && kept.p.exitCode === null && kept.p.signalCode === null) kept.p.kill(); } catch { /* exited */ }
+    try { if (kept.pids) sweep([...Object.values(childRows(kept.pids)), ...(kept.parent ? [kept.parent] : [])]); } catch { /* best effort */ }
     rmDir(dir);
   }
 });

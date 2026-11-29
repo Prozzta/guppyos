@@ -28,7 +28,8 @@ import * as fsp from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { HUMAN_RELAY_RE } from '../shared/mailWakeClass';
 import { cardIdValue, isValidMailId, mailBodyHash, type MailLedgerDoc } from './mailLedger';
-import { mergeHotCold, readArchive } from './taskArchive';
+import { appendBehind, withPendingAppends, writeBehindOn, type AppendPart } from './writeBehind';
+import { ARCHIVE_DIR, archiveWriteGen, isArchiveFile, mergeHotCold, parseArchive, readArchive } from './taskArchive';
 
 export const MAIL_CARDS_DIR = join('state', 'mail-cards');
 export const MAIL_LINKS_FILE = '_links.jsonl';
@@ -175,13 +176,50 @@ export function registryMentions(cardIds: Iterable<string>): (text: string) => s
 
 /** Every card id ever made (tasks.json, then the archive), registry spelling. */
 export function registryCardIds(hiveRoot: string): string[] {
+  return drain(registryCardIdsSteps(hiveRoot));
+}
+
+/**
+ * `registryCardIds` as steps, so the startup catch-up reads tasks.json and the archive through its
+ * own driver (node:fs/promises) like every other file it reads. LAG-SYNC-IO-107: they were read
+ * synchronously in the middle of that asynchronous scan, megabytes on Electron main.
+ * An archive append by this process during the reads restarts them (a pass moves cards out of
+ * tasks.json, a revive moves one back; a mix of before and after could miss a card); after three
+ * overtaken reads the files are read synchronously, as before.
+ */
+export function* registryCardIdsSteps(hiveRoot: string): Generator<MailScanOp | undefined, string[], unknown> {
   let hot: unknown[] = [];
-  try {
-    const j = JSON.parse(readFileSync(join(hiveRoot, 'tasks.json'), 'utf8')) as { tasks?: unknown };
-    if (Array.isArray(j?.tasks)) hot = j.tasks;
-  } catch { /* no tasks.json */ }
   let archived: ReturnType<typeof readArchive> = new Map();
-  try { archived = readArchive(hiveRoot); } catch { /* no archive */ }
+  let settled = false;
+  for (let attempt = 0; attempt < 3 && !settled; attempt++) {
+    const gen = archiveWriteGen();
+    hot = [];
+    const text = yield { read: join(hiveRoot, 'tasks.json') };
+    try {
+      const j = (typeof text === 'string' ? JSON.parse(text) : null) as { tasks?: unknown } | null;
+      if (Array.isArray(j?.tasks)) hot = j.tasks;
+    } catch { /* not JSON: as for no tasks.json */ }
+    const dir = join(hiveRoot, ARCHIVE_DIR);
+    const listed = yield { readdir: dir };
+    const names = Array.isArray(listed) ? (listed as unknown[]).filter((n): n is string => typeof n === 'string' && isArchiveFile(n)).sort() : [];
+    const texts: string[] = [];
+    for (const name of names) {
+      const t = yield { read: join(dir, name) };
+      if (typeof t === 'string') texts.push(t);
+    }
+    if (gen !== archiveWriteGen()) continue;
+    archived = parseArchive(texts);
+    settled = true;
+  }
+  if (!settled) {
+    hot = [];
+    try {
+      const j = JSON.parse(readFileSync(join(hiveRoot, 'tasks.json'), 'utf8')) as { tasks?: unknown };
+      if (Array.isArray(j?.tasks)) hot = j.tasks;
+    } catch { /* no tasks.json */ }
+    archived = new Map();
+    try { archived = readArchive(hiveRoot); } catch { /* no archive */ }
+  }
   const ids: string[] = [];
   for (const c of mergeHotCold(hot, archived)) {
     const id = (c as { id?: unknown } | null)?.id;
@@ -219,6 +257,9 @@ export class MailCardIndex {
   private deferred: Array<{ id: string; entries: () => { link: MailLinkRecord; rows: MailCardRow[] } | null }> = [];
   private deferredIds = new Set<string>();
 
+  /** LAG-SYNC-WRITES-107: told when a record queued for a write-behind append could not be written. */
+  onWriteFailed: ((mailId: string, error: unknown) => void) | null = null;
+
   constructor(readonly hiveRoot: string) {}
 
   get dir(): string { return join(this.hiveRoot, MAIL_CARDS_DIR); }
@@ -228,7 +269,9 @@ export class MailCardIndex {
     const links = new Map<string, MailLinkRecord>();
     const conv = new Map<string, Set<string>>();
     let text = '';
-    try { text = readFileSync(join(this.dir, MAIL_LINKS_FILE), 'utf8'); } catch { /* none yet */ }
+    const file = join(this.dir, MAIL_LINKS_FILE);
+    try { text = readFileSync(file, 'utf8'); } catch { /* none yet */ }
+    text = withPendingAppends(file, text) ?? '';   // LAG-SYNC-WRITES-107: records queued, not on disk yet
     for (const line of text.split(/\r?\n/)) MailCardIndex.parseLine(line, links, conv);
     this.links = links;
     this.convCards = conv;
@@ -251,7 +294,9 @@ export class MailCardIndex {
    */
   *primeSteps(): Generator<MailScanOp | undefined, void, unknown> {
     if (this.links) return;
-    const text = yield { read: join(this.dir, MAIL_LINKS_FILE) };
+    const file = join(this.dir, MAIL_LINKS_FILE);
+    const read = yield { read: file };
+    const text = withPendingAppends(file, typeof read === 'string' ? read : null);   // LAG-SYNC-WRITES-107
     const links = new Map<string, MailLinkRecord>();
     const conv = new Map<string, Set<string>>();
     const lines = typeof text === 'string' ? text.split(/\r?\n/) : [];
@@ -324,11 +369,17 @@ export class MailCardIndex {
    * link record. A message id already recorded appends nothing (false). Rows are written before the
    * link record, so a crash in between re-writes rows on the next try (readers dedupe by id), never
    * leaves a link without its rows.
+   *
+   * LAG-SYNC-WRITES-107: with write-behind on (the app), the appends are queued on one serial lane, in the
+   * same order, and written off the main thread. The record is known in memory at once, and every reader
+   * in this process adds the queued text to the file it read (withPendingAppends). A failed append
+   * forgets the record again (onWriteFailed), so the next start's catch-up records it.
    */
   record(link: MailLinkRecord, rows: readonly MailCardRow[]): boolean {
     const links = this.load();
     if (!isValidMailId(link.mailId) || links.has(link.mailId)) return false;
-    mkdirSync(this.dir, { recursive: true });
+    const behind = writeBehindOn();
+    if (!behind) mkdirSync(this.dir, { recursive: true });
     const byFile = new Map<string, string[]>();
     for (const row of rows) {
       const f = cardFileName(row.card);
@@ -336,6 +387,24 @@ export class MailCardIndex {
       const list = byFile.get(f) ?? [];
       list.push(`${JSON.stringify(row)}\n`);
       byFile.set(f, list);
+    }
+    if (behind) {
+      const parts: AppendPart[] = [];
+      for (const [f, lines] of byFile) parts.push({ file: join(this.dir, f), text: lines.join('') });
+      parts.push({ file: join(this.dir, MAIL_LINKS_FILE), text: `${JSON.stringify(link)}\n` });
+      links.set(link.mailId, link);
+      this.noteConv(link);
+      appendBehind(parts, (error) => {
+        const now = this.links;
+        if (now && now.get(link.mailId) === link) {
+          now.delete(link.mailId);
+          const conv = new Map<string, Set<string>>();
+          for (const r of now.values()) MailCardIndex.noteConvInto(r, conv);
+          this.convCards = conv;
+        }
+        this.onWriteFailed?.(link.mailId, error);
+      });
+      return true;
     }
     for (const [f, lines] of byFile) appendFileSync(join(this.dir, f), lines.join(''));
     appendFileSync(join(this.dir, MAIL_LINKS_FILE), `${JSON.stringify(link)}\n`);
@@ -540,6 +609,15 @@ export interface ProvenMailOptions {
   known?: (id: string) => boolean;
 }
 
+/** Addresses that are not agent ids and reach god: 'god' itself, 'human' (god is the Human's
+ *  proxy here) and 'breaker'. BREAKER-REPLY-UNDELIVERABLE-108: the circuit breaker's mails are
+ *  requests from the sender id 'breaker' and tell the agent to take its answer to god, so an
+ *  answer addressed to that sender goes to god (it used to bounce as "no agent breaker").
+ *  One set for the router, the ledger command's send-time check and the proven-mail pairing. */
+export const GOD_ADDRESSES: ReadonlySet<string> = new Set(['god', 'human', 'breaker']);
+/** The agent id a direct `to` is delivered to. */
+export const resolveMailTo = (to: string, godId: string): string => (GOD_ADDRESSES.has(to) ? godId : to);
+
 /**
  * The messages a hive's primary records prove were delivered (see the header): main's MailLedger
  * entries (the body only when an inbox copy hashes to the entry's bodyHash), and inbox / inbox/.done
@@ -563,7 +641,7 @@ function* provenMailSteps(hiveRoot: string, o: ProvenMailOptions = {}): Steps<Pr
   const agentsDir = join(hiveRoot, 'agents');
   const agents = ((yield { readdir: agentsDir }) as string[] | undefined ?? []).filter((a) => isValidMailId(a));
   const godId = ((r) => (typeof (r as { godId?: unknown } | undefined)?.godId === 'string' ? (r as { godId: string }).godId : 'god'))(yield* readJsonStep(join(hiveRoot, 'registry.json')));
-  const recipientOf = (to: unknown): string => (to === 'god' || to === 'human' ? godId : str(to));
+  const recipientOf = (to: unknown): string => resolveMailTo(str(to), godId);
   const incremental = typeof o.known === 'function';
   // the scan manifests of the last start (the startup catch-up only)
   const prior = new Map<string, AgentScan>();
@@ -712,7 +790,7 @@ export const CATCHUP_SLICE_MS = 8;
 export function* backfillMailCardSteps(hiveRoot: string, now: string, index: MailCardIndex = new MailCardIndex(hiveRoot), incremental = false): Generator<Step, MailCardBackfillCounts, unknown> {
   if (incremental) yield* index.primeSteps();
   const { mails, excluded, scans } = yield* provenMailSteps(hiveRoot, incremental ? { known: (id) => index.has(id) } : {});
-  const cardIds = registryCardIds(hiveRoot);
+  const cardIds = yield* registryCardIdsSteps(hiveRoot);
   const canon = new Map(cardIds.map((c) => [c.toLowerCase(), c]));
   const conv = new Map<string, Set<string>>();
   for (const m of mails) {

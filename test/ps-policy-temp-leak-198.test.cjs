@@ -28,6 +28,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
+const { nodeEnv } = require('./tools/node-env.cjs');
 const { psEnv, psTempDir, sweepPsTempDirs, KEY, TEMP_KEYS } = require('./tools/ps-env.cjs');
 const { sharedTemp } = require('./tools/shared-temp.cjs');
 
@@ -74,19 +75,33 @@ test('TEMPDIR: under a temp jail, psTempDir is under the real temp folder, not t
   assert.ok(under(psTempDir(), sharedTemp()), 'PS POLICY: in this process too, psTempDir is under sharedTemp()');
 });
 
-/** PowerShell with psEnv(base, { temp }), printing its GetTempPath(), while `dirs` are watched. Resolves { out, seen }. */
-function psWatched(base, temp, dirs) {
+/** PowerShell with psEnv(base, { temp }), running `command` (default: print its GetTempPath()), while
+ *  `dirs` are watched. Resolves { out, seen } plus how the PowerShell ended: { error, code, signal, err }
+ *  (the spawn error's code, the exit code, the signal, its stderr). */
+function psWatched(base, temp, dirs, command = '[IO.Path]::GetTempPath()') {
   const seen = Object.fromEntries(Object.keys(dirs).map((k) => [k, new Set()]));
   const watchers = Object.entries(dirs).map(([k, d]) => fs.watch(d, (_e, f) => { if (f) seen[k].add(String(f)); }));
   return new Promise((resolve) => {
-    const c = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '[IO.Path]::GetTempPath()'],
-      { env: psEnv(base, { temp }), windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const c = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
+      { env: psEnv(base, { temp }), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
+    let err = '';
+    const end = { error: null, code: null, signal: null };
     c.stdout.on('data', (d) => { out += d; });
-    const done = () => setTimeout(() => { for (const w of watchers) w.close(); resolve({ out: out.trim(), seen }); }, 500);
-    c.on('error', done);
-    c.on('close', done);
+    c.stderr.on('data', (d) => { err += d; });
+    const done = () => setTimeout(() => { for (const w of watchers) w.close(); resolve({ out: out.trim(), seen, ...end, err: err.trim() }); }, 500);
+    c.on('error', (e) => { end.error = e.code || e.message; done(); });
+    c.on('close', (code, signal) => { end.code = code; end.signal = signal; done(); });
   });
+}
+
+/** FLAKE-PS-POLICY-TEMP-LEAK-198-L164 (the 2026-11-20 Electron red): the control PowerShell printed
+ *  nothing, and path.resolve('') is the cwd, so the cell failed as "its temp folder is <the work tree>".
+ *  psWatched kept neither the exit code, the signal, the spawn error nor stderr, so the cause was lost.
+ *  A PowerShell that did not start, print and exit 0 now fails here, by what it did. */
+function ranToEnd(r, what) {
+  assert.deepEqual({ error: r.error, code: r.code, signal: r.signal, printed: r.out !== '' }, { error: null, code: 0, signal: null, printed: true },
+    `PS POLICY${what}: the PowerShell started, printed its temp folder and exited 0 (stderr: ${r.err || 'none'})`);
 }
 
 test('BEHAVIOUR: with psEnv the real PowerShell writes its policy test files in psTempDir and never in the jail; without, in the jail', { skip: !WIN && 'Windows PowerShell only', timeout: 120_000 }, async () => {
@@ -95,6 +110,8 @@ test('BEHAVIOUR: with psEnv the real PowerShell writes its policy test files in 
   const jailEnv = { ...process.env, TEMP: jail, TMP: jail, TMPDIR: jail };
   const fixed = await psWatched(jailEnv, true, { jail, ps: psTempDir() });
   const control = await psWatched(jailEnv, false, { jail, ps: psTempDir() }); // the mutant "psEnv leaves the temp alone"
+  ranToEnd(fixed, '');
+  ranToEnd(control, ' control');
   // The control: proves this machine's PowerShell writes the files in the temp it inherits, so the checks have teeth.
   assert.equal(path.resolve(control.out), path.resolve(jail), 'PS POLICY control: without psEnv PowerShell\'s temp folder is the jail');
   assert.ok([...control.seen.jail].some((f) => POLICY.test(f)), `PS POLICY control: without psEnv the policy files are written in the jail (${[...control.seen.jail]})`);
@@ -102,6 +119,21 @@ test('BEHAVIOUR: with psEnv the real PowerShell writes its policy test files in 
   assert.ok([...fixed.seen.ps].some((f) => POLICY.test(f)), `PS POLICY: with psEnv the policy files are written in psTempDir (${[...fixed.seen.ps]})`);
   assert.deepEqual([...fixed.seen.jail].filter((f) => POLICY.test(f)), [], 'PS POLICY: with psEnv no policy file is written in the jail');
   assert.deepEqual(fs.readdirSync(jail), [], 'PS POLICY: the jail is empty');
+});
+
+test('BEHAVIOUR teeth: a PowerShell that prints nothing fails by its exit code, not as a wrong temp folder', { skip: !WIN && 'Windows PowerShell only', timeout: 120_000 }, async () => {
+  const jail = path.join(tmpRoot, 'jail-silent');
+  fs.mkdirSync(jail);
+  const silent = await psWatched({ ...process.env, TEMP: jail, TMP: jail, TMPDIR: jail }, false, { jail }, 'exit 7');
+  assert.equal(silent.out, '', 'PS POLICY teeth: the PowerShell printed nothing');
+  // What the 2026-11-20 red reported: an empty output read as a folder is the cwd.
+  assert.equal(path.resolve(silent.out), process.cwd(), 'PS POLICY teeth: an empty output resolves to the cwd');
+  assert.throws(() => ranToEnd(silent, ' control'), (e) => {
+    assert.equal(e.code, 'ERR_ASSERTION');
+    assert.deepEqual(e.actual, { error: null, code: 7, signal: null, printed: false }, 'PS POLICY teeth: the failure carries the exit code');
+    assert.match(e.message, /PS POLICY control: the PowerShell started, printed its temp folder and exited 0/);
+    return true;
+  });
 });
 
 /** A dead pid: a node child that has exited (its pid is not reused within the test). */
@@ -139,44 +171,201 @@ test('SWEEP: dead pids\' guppy-pstemp folders are removed, live ones and other n
 
 /** Andy's probe: a test process (TEMP = jail) runs PowerShell through psEnv(..., { temp }), kills it the
  *  moment a policy file shows in the temp it gave it, and is then itself killed (no exit handler). */
-function killedOnFirstFile(jail, shared, temp) {
+function killedOnFirstFile(jail, shared, temp, open = (pid) => procHold().procOpen(pid), signal, stallMs = 0) {
   const inner = path.join(tmpRoot, 'killed-inner.cjs');
   fs.writeFileSync(inner, `
 const fs = require('fs'), { spawn } = require('child_process');
 const { psEnv } = require(${JSON.stringify(path.join(__dirname, 'tools', 'ps-env.cjs'))});
 const temp = process.argv[2] === 'on';
+// FLAKE-PS-POLICY-CONTROL-KILL-RACE-172: a late kill, modelled. The watcher's callback is held for this
+// long before it kills, as a starved event loop holds it; PowerShell deletes its policy files ~6 ms
+// after it made them.
+const stall = Number(process.argv[3]);
 const dir = psEnv(process.env, { temp }).TEMP;
 const c = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 20'], { env: psEnv(process.env, { temp }), windowsHide: true, stdio: 'ignore' });
 let killed = false;
-fs.watch(dir, (_e, f) => { if (!killed && /^__PSScriptPolicyTest_/.test(String(f))) { killed = true; c.kill(); process.stdout.write('killed ' + f + '\\n'); } });
-setTimeout(() => { c.kill(); process.stdout.write('timer\\n'); }, 30000);
+// The kill only starts the PowerShell's end: say 'killed' (and be killed) once it has exited. Its process
+// object is signalled only after its threads have ended and its handles are closed, so by then it holds
+// nothing in the folder the sweep removes (FLAKE-PS-POLICY-TEMP-LEAK-198-L164).
+const afterExit = (say) => { if (c.exitCode !== null || c.signalCode !== null) say(); else { c.kill(); c.once('exit', say); } };
+fs.watch(dir, (_e, f) => { if (!killed && /^__PSScriptPolicyTest_/.test(String(f))) { killed = true; if (stall) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, stall); afterExit(() => process.stdout.write('killed ' + f + '\\n')); } });
+setTimeout(() => afterExit(() => process.stdout.write('timer\\n')), 30000);
 `);
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const env = { ...process.env, TEMP: jail, TMP: jail, TMPDIR: jail, GUPPY_SHARED_TEMP: shared, PSModuleAnalysisCachePath: path.join(tmpRoot, 'modcache', 'ModuleAnalysisCache') };
-    const p = spawn(process.execPath, [inner, temp ? 'on' : 'off'], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const p = spawn(process.execPath, [inner, temp ? 'on' : 'off', String(stallMs)], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    // FLAKE-PS-POLICY-TEMP-LEAK-198-L164: the test process is held by handle from its spawn, BEFORE the
+    // kill, until the caller has swept. While the hold is open Windows cannot give its pid to another
+    // process, so the sweep's kill(pid, 0) answers for this process (exited: ESRCH), not a stranger.
+    // procOpen takes only a running child of ours: opened later, it would throw "already exited".
+    // FLAKE-PS-POLICY-KILLED-CELL-HANG-108: from here the process runs, and only this helper ends it.
+    // If the hold cannot be opened, end it and report once it has gone: left alone it never ends.
+    let hold;
+    try { hold = open(p.pid); } catch (e) { p.once('close', () => reject(e)); p.kill('SIGKILL'); return; }
+    // (b) The same when the cell is ended while the process runs (its timeout aborts its signal).
+    let ended = null;
+    const onEnd = () => { ended = { why: signal.reason }; p.kill('SIGKILL'); };
+    if (signal) { if (signal.aborted) onEnd(); else signal.addEventListener('abort', onEnd, { once: true }); }
     let out = '';
     p.stdout.on('data', (d) => { out += d; if (/killed|timer/.test(out)) p.kill('SIGKILL'); });
-    p.on('close', () => setTimeout(() => resolve({ out, pid: p.pid }), 1000));
+    p.on('close', () => {
+      if (signal) signal.removeEventListener('abort', onEnd);
+      if (ended) { procHold().procClose(hold); reject(ended.why); return; }
+      // The exit itself, read through the hold (no timer): 'close' comes after the process has ended.
+      try { assert.equal(procHold().procAlive(hold), false, 'PS POLICY: the killed test process has exited (read through its hold)'); } catch (e) { procHold().procClose(hold); reject(e); return; }
+      resolve({ out, pid: p.pid, hold });
+    });
   });
 }
 
-test('KILLED: PowerShell killed on its first policy file, then its test process killed: the jail stays clean, the left folder is swept', { skip: !WIN && 'Windows PowerShell only', timeout: 120_000 }, async () => {
+/** The fs-handle addon's process holds (PTY-KILL-PID-IDENTITY), loaded on first use (Windows only). */
+let holdAddon;
+function procHold() {
+  if (!holdAddon) {
+    const mod = { exports: {} };
+    process.dlopen(mod, path.join(__dirname, '..', 'resources', 'fs-handle', 'bin', 'guppy_fs_handle.node'));
+    holdAddon = mod.exports;
+  }
+  return holdAddon;
+}
+
+/** Why the sweep kept the killed process's folder: the two ways sweepPsTempDirs returns less. Its pid
+ *  answered alive (EPERM counts as alive), or rmSync threw and the sweep swallowed it ("in use: next
+ *  sweep"). Removes what it can, so call it only when the sweep already fell short. */
+function whyKept(shared, left, pid) {
+  let alive;
+  try { process.kill(pid, 0); alive = 'alive'; } catch (e) { alive = e.code; }
+  const rm = left.filter((n) => fs.existsSync(path.join(shared, n))).map((n) => {
+    try { fs.rmSync(path.join(shared, n), { recursive: true, force: true }); return `${n}: removed on a second try`; } catch (e) { return `${n}: rmSync ${e.code} ${e.path || ''}`; }
+  });
+  return `kill(${pid}, 0) said ${alive}; direct rmSync: ${rm.join('; ') || 'nothing left to remove'}`;
+}
+
+test('KILLED: PowerShell killed on its first policy file, then its test process killed: the jail stays clean, the left folder is swept', { skip: !WIN && 'Windows PowerShell only', timeout: 120_000 }, async (t) => {
   const jail = path.join(tmpRoot, 'jail-killed');
   const shared = path.join(tmpRoot, 'shared-killed');
   fs.mkdirSync(jail);
   fs.mkdirSync(shared);
   // The control (the mutant "psEnv leaves the temp alone"): the cut-short PowerShell leaves its policy file in the jail.
-  const control = await killedOnFirstFile(jail, shared, false);
+  // Both runs have the same no-delete jail (FLAKE-PS-POLICY-CONTROL-KILL-RACE-172), so they differ in psEnv alone.
+  const control = await withNoDelete(jail, () => killedOnFirstFile(jail, shared, false, undefined, t.signal));
+  procHold().procClose(control.hold);
   assert.match(control.out, /^killed __PSScriptPolicyTest_/, 'PS POLICY control: the PowerShell was killed on its first policy file');
   assert.ok(fs.readdirSync(jail).some((f) => POLICY.test(f)), `PS POLICY control: without psEnv the killed PowerShell leaves its policy file in the jail (${fs.readdirSync(jail)})`);
   for (const f of fs.readdirSync(jail)) fs.rmSync(path.join(jail, f), { recursive: true, force: true });
-  const fixed = await killedOnFirstFile(jail, shared, true);
+  const fixed = await withNoDelete(jail, () => killedOnFirstFile(jail, shared, true, undefined, t.signal));
+  try {
+    assert.match(fixed.out, /^killed __PSScriptPolicyTest_/, 'PS POLICY: the PowerShell was killed on its first policy file');
+    assert.deepEqual(fs.readdirSync(jail), [], 'PS POLICY: with psEnv the killed PowerShell leaves nothing in the jail');
+    const left = fs.readdirSync(shared);
+    assert.deepEqual(left.map((n) => n.replace(/-[^-]+$/, '')), [`guppy-pstemp-${fixed.pid}`], `PS POLICY: the killed test process left its own folder in the real temp folder (${left})`);
+    const removed = sweepPsTempDirs(shared);
+    // The pid was still reserved through the sweep: the hold was open (procAlive throws on a closed one).
+    assert.equal(procHold().procAlive(fixed.hold), false, 'PS POLICY: the killed test process stays held through the sweep, so its pid is not reused');
+    assert.deepEqual(removed, left, `PS POLICY: the sweep removes the dead test process's folder${removed.length === left.length ? '' : ` (kept: ${whyKept(shared, left, fixed.pid)})`}`);
+    assert.deepEqual(fs.readdirSync(shared), [], 'PS POLICY: the real temp folder is clean after the sweep');
+  } finally {
+    procHold().procClose(fixed.hold);
+  }
+});
+
+// FLAKE-PS-POLICY-CONTROL-KILL-RACE-172: the control's kill and PowerShell's own delete of its policy
+// files were not ordered. PowerShell makes the two files, checks them and deletes them within ~6 ms; the
+// kill is sent from a folder watcher's callback in another process. A callback that ran later than that
+// (a loaded machine) killed a PowerShell that had already deleted them, and the control found an empty
+// jail (two suite reds). Here the callback is held for KILL_STALL_MS, far past the delete, every time.
+//
+// The order is now fixed by the jail, not by speed: while a KILLED run is going, nothing can be deleted
+// from its jail (two deny entries for Everyone: "delete child" on the folder, and "delete" inherited by
+// its files). PowerShell's own delete is refused, it carries on (measured: exit 0, FullLanguage), and
+// the file is there whenever the kill lands. So the control no longer shows that the KILL is what left
+// the file. It shows what it is there for: without psEnv the policy files are written in the jail, and
+// with psEnv (the same jail, the same deny) they are not. Creating, listing and reading stay allowed.
+// The entries are removed before the cell reads or clears the jail; a file that is hard-killed between
+// the two leaves a jail that only `icacls <jail> /remove:d *S-1-1-0` unlocks.
+const EVERYONE = '*S-1-1-0';
+function noDelete(dir) {
+  const icacls = (args) => spawnSync('icacls.exe', [dir, ...args], { encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+  const set = icacls(['/deny', `${EVERYONE}:(DC)`, '/deny', `${EVERYONE}:(OI)(IO)(D)`]);
+  assert.equal(set.status, 0, `PS POLICY: the jail was made no-delete (${set.stdout}${set.stderr})`);
+  return () => {
+    const undo = icacls(['/remove:d', EVERYONE]);
+    assert.equal(undo.status, 0, `PS POLICY: the jail's no-delete entries were removed (${undo.stdout}${undo.stderr})`);
+  };
+}
+async function withNoDelete(dir, run) {
+  const undo = noDelete(dir);
+  try { return await run(); } finally { undo(); }
+}
+const KILL_STALL_MS = 1_000;
+test('KILLED control: a kill that lands late still finds the policy file in the jail (stalled watcher modelled)', { skip: !WIN && 'Windows PowerShell only', timeout: 120_000 }, async (t) => {
+  const jail = path.join(tmpRoot, 'jail-late');
+  const shared = path.join(tmpRoot, 'shared-late');
+  fs.mkdirSync(jail);
+  fs.mkdirSync(shared);
+  const control = await withNoDelete(jail, () => killedOnFirstFile(jail, shared, false, undefined, t.signal, KILL_STALL_MS));
+  procHold().procClose(control.hold);
+  assert.match(control.out, /^killed __PSScriptPolicyTest_/, 'PS POLICY control: the PowerShell was killed on its first policy file');
+  assert.ok(fs.readdirSync(jail).some((f) => POLICY.test(f)), `PS POLICY control: without psEnv the killed PowerShell leaves its policy file in the jail, however late the kill (${fs.readdirSync(jail)})`);
+  // The same late kill with psEnv: the same no-delete jail holds nothing, so the file above is psEnv's absence, not the deny.
+  for (const f of fs.readdirSync(jail)) fs.rmSync(path.join(jail, f), { recursive: true, force: true });
+  const fixed = await withNoDelete(jail, () => killedOnFirstFile(jail, shared, true, undefined, t.signal, KILL_STALL_MS));
+  procHold().procClose(fixed.hold);
   assert.match(fixed.out, /^killed __PSScriptPolicyTest_/, 'PS POLICY: the PowerShell was killed on its first policy file');
-  assert.deepEqual(fs.readdirSync(jail), [], 'PS POLICY: with psEnv the killed PowerShell leaves nothing in the jail');
-  const left = fs.readdirSync(shared);
-  assert.deepEqual(left.map((n) => n.replace(/-[^-]+$/, '')), [`guppy-pstemp-${fixed.pid}`], `PS POLICY: the killed test process left its own folder in the real temp folder (${left})`);
-  assert.deepEqual(sweepPsTempDirs(shared), left, 'PS POLICY: the sweep removes the dead test process\'s folder');
-  assert.deepEqual(fs.readdirSync(shared), [], 'PS POLICY: the real temp folder is clean after the sweep');
+  assert.deepEqual(fs.readdirSync(jail), [], 'PS POLICY: with psEnv the late-killed PowerShell leaves nothing in the jail');
+});
+
+// FLAKE-PS-POLICY-KILLED-CELL-HANG-108: the hold is opened after the test process is started. When it
+// cannot be opened (a tree where the fs-handle addon is not built: the load throws), the helper must not
+// leave that process behind: nothing would ever kill it, it never ends by itself (it watches a folder),
+// and the test file then never ends either.
+test('KILLED helper: when the hold cannot be opened the test process it started is ended, not left running', { skip: !WIN && 'Windows PowerShell only', timeout: 120_000 }, async () => {
+  const jail = path.join(tmpRoot, 'jail-nohold');
+  const shared = path.join(tmpRoot, 'shared-nohold');
+  fs.mkdirSync(jail);
+  fs.mkdirSync(shared);
+  // This cell's own hold on the started process (so its pid cannot be given to another), then the failure.
+  let own, pid;
+  const noHold = (p) => { pid = p; own = procHold().procOpen(p); throw new Error('no hold for this cell'); };
+  try {
+    await assert.rejects(killedOnFirstFile(jail, shared, false, noHold), /no hold for this cell/, 'PS POLICY helper: the failure to open the hold is what the helper reports');
+    assert.equal(procHold().procAlive(own), false, `PS POLICY helper: THE TEST PROCESS IS LEFT RUNNING: the helper has given its result and pid ${pid} (killed-inner.cjs) is still alive; nothing will end it and the test file cannot end`);
+  } finally {
+    // Whatever the helper did, this cell leaves no process: the pid is ours while the hold is open.
+    if (own !== undefined) { if (procHold().procAlive(own)) process.kill(pid, 'SIGKILL'); procHold().procClose(own); }
+  }
+});
+
+// FLAKE-PS-POLICY-KILLED-CELL-HANG-108 (b): a cell that is ended while its test process runs (by its own
+// timeout: node:test then aborts the cell's signal, t.signal) must not leave that process behind either.
+// The trigger is measured, not timed: the signal is aborted as soon as the hold is open, with the
+// process running and nothing reported yet.
+test('KILLED helper: when the cell is ended while its test process runs, the process is ended with it', { skip: !WIN && 'Windows PowerShell only', timeout: 120_000 }, async () => {
+  const jail = path.join(tmpRoot, 'jail-ended');
+  const shared = path.join(tmpRoot, 'shared-ended');
+  fs.mkdirSync(jail);
+  fs.mkdirSync(shared);
+  const ended = new AbortController();
+  const reason = new Error('the cell was ended');
+  // This cell's own hold as well as the helper's, and the end of the cell one loop turn after both are open.
+  let own, pid, aliveThen;
+  const open = (p) => {
+    pid = p;
+    own = procHold().procOpen(p);
+    setImmediate(() => { aliveThen = procHold().procAlive(own); ended.abort(reason); });
+    return procHold().procOpen(p);
+  };
+  try {
+    const got = await killedOnFirstFile(jail, shared, false, open, ended.signal).then((r) => ({ r }), (e) => ({ e }));
+    if (got.r) procHold().procClose(got.r.hold);
+    assert.equal(aliveThen, true, 'PS POLICY helper: the test process was running when the cell was ended (the premise of this cell)');
+    assert.ok(got.e, `PS POLICY helper: THE TEST PROCESS OUTLIVES ITS CELL: the cell was ended with pid ${pid} (killed-inner.cjs) running, and the helper let it run on (it went on to report ${JSON.stringify(got.r && got.r.out)})`);
+    assert.equal(got.e, reason, 'PS POLICY helper: the end of the cell is what the helper reports');
+    assert.equal(procHold().procAlive(own), false, `PS POLICY helper: THE TEST PROCESS IS LEFT RUNNING: the helper has given its result and pid ${pid} (killed-inner.cjs) is still alive`);
+  } finally {
+    // Whatever the helper did, this cell leaves no process: the pid is ours while the hold is open.
+    if (own !== undefined) { if (procHold().procAlive(own)) process.kill(pid, 'SIGKILL'); procHold().procClose(own); }
+  }
 });
 
 test('RUNNER: run-tests sweeps dead pids\' folders at the end of a run', () => {
@@ -269,7 +458,7 @@ const PK = {
     const script = `const m = require(${JSON.stringify(envPath)}); const e = m.psEnv(); process.stdout.write(JSON.stringify({ dir: m.psCacheDir(), key: e[m.KEY], made: require('fs').existsSync(m.psCacheDir()) }));`;
     const r = spawnSync(process.execPath, ['-e', script], {
       encoding: 'utf8', windowsHide: true, timeout: 60_000,
-      env: { ...withoutCacheKey(process.env), TEMP: jail, TMP: jail, TMPDIR: jail, GUPPY_SHARED_TEMP: shared }
+      env: nodeEnv({ ...withoutCacheKey(process.env), TEMP: jail, TMP: jail, TMPDIR: jail, GUPPY_SHARED_TEMP: shared })
     });
     assert.equal(r.status, 0, r.stderr);
     const o = JSON.parse(r.stdout);
@@ -318,7 +507,7 @@ const PK = {
     assert.equal(m.psEnv({ psmoduleanalysiscachepath: 'C:/x' }, { temp: false }).psmoduleanalysiscachepath, 'C:/x', 'PS POLICY PSMAC ENV: psEnv keeps an inherited key');
   },
 
-  /** Every test call of the product listing passes psEnv (heavy-job-lock MF4 LIVE, opaque-196 E2E). */
+  /** Every test call of the product listing passes psEnv (heavy-job-lock MF4 LIVE, opaque-196 E2E: its shared helper, HEAVY-LOCK-OPAQUE-196-MUSTC-REALPROBE-108). */
   census() {
     const files = [];
     const walk = (d) => {
@@ -337,7 +526,7 @@ const PK = {
       callers.push(path.relative(__dirname, f).split(path.sep).join('/'));
       for (const u of unguardedProbes(src)) bad.push(`${path.basename(f)}: ${u}`);
     }
-    assert.ok(callers.includes('heavy-job-lock.test.cjs') && callers.includes('heavy-lock/heavy-lock-opaque-196.test.cjs'), `the census sees the callers (${callers})`);
+    assert.ok(callers.includes('heavy-job-lock.test.cjs') && callers.includes('heavy-lock/opaque-196-e2e.cjs'), `the census sees the callers (${callers})`);
     assert.deepEqual(bad, [], 'PS POLICY PRODUCT CENSUS: every test call of probeProcesses passes psEnv');
   }
 };
@@ -385,7 +574,7 @@ const PS_MUTANTS = [
   { name: 'P7 a live pid keeps its folder however old', file: PS_ENV, from: '(alive(Number(m[1])) && !stale(n))', to: 'alive(Number(m[1]))', k: (src) => PK.sweepStale(psEnvCopy(src)) },
   { name: 'P8 the legacy name matches any guppy-ps folder', file: PS_ENV, from: 'const PS_LEGACY_RE = /^guppy-ps(?:temp|mac)-[^-]{6}$/;', to: 'const PS_LEGACY_RE = /^guppy-ps/;', k: (src) => PK.sweepStale(psEnvCopy(src)) },
   { name: 'P4 a test probes without psEnv', file: path.join(__dirname, 'heavy-job-lock.test.cjs'), from: "probeProcesses(require('./tools/ps-env.cjs').psEnv())", to: 'probeProcesses()', k: (src) => assert.equal(unguardedProbes(src).length, 1, 'PS POLICY PRODUCT CENSUS mutant: the census catches it'), census: true },
-  { name: 'P5 a test passes the bare listing as its probe', file: path.join(__dirname, 'heavy-lock', 'heavy-lock-opaque-196.test.cjs'), from: "probe: () => M.probeProcesses(require('../tools/ps-env.cjs').psEnv()),", to: 'probe: M.probeProcesses,', k: (src) => assert.equal(unguardedProbes(src).length, 1, 'PS POLICY PRODUCT CENSUS mutant: the census catches it'), census: true }
+  { name: 'P5 a test passes the bare listing as its probe', file: path.join(__dirname, 'heavy-lock', 'opaque-196-e2e.cjs'), from: "probe: () => M.probeProcesses(require('../tools/ps-env.cjs').psEnv()),", to: 'probe: M.probeProcesses,', k: (src) => assert.equal(unguardedProbes(src).length, 1, 'PS POLICY PRODUCT CENSUS mutant: the census catches it'), census: true }
 ];
 
 test('MUTANT CENSUS PS-POLICY-PRODUCT-TEMP: each mutant applies once and dies', { timeout: 300_000 }, async () => {

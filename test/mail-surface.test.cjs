@@ -317,7 +317,7 @@ async function floor(t, { providers = {}, steer = null, emit, claimWorkingSet } 
   const events = [];
   const hive = new HiveManager(() => home, emit ?? ((ch, p) => { events.push({ ch, p }); return true; }));
   const server = { current: null };
-  t.after(() => { try { server.current?.stop(); } catch { /* noop */ } hive.dispose(); fs.rmSync(home, { recursive: true, force: true }); });
+  t.after(async () => { try { server.current?.stop(); } catch { /* noop */ } hive.dispose(); await hive.drainReads(); fs.rmSync(home, { recursive: true, force: true }); });
   await hive.ensureAgent({ id: 'god-1', name: 'Michael', provider: 'claude', cwd: home, isGod: true });
   for (const id of Object.keys(providers)) await hive.ensureAgent({ id, name: id, provider: 'claude', cwd: home });
   const reg = hive.registry.bind(hive);
@@ -490,7 +490,7 @@ test('Jim M-3 gate: a SessionStart(compact) with a FULL working set, the carry a
   const full = `# Memory working set — cl-1\n${'- a synthetic claim line about the widget relay [c:c-000000000001]\n'.repeat(200)}`.slice(0, WORKING_SET_MAX_CHARS);
   assert.equal(full.length, WORKING_SET_MAX_CHARS);
   const f = await floor(t, { providers: { 'cl-1': 'claude' }, claimWorkingSet: () => full });
-  f.hive.writeTasks([{ id: 'CARD-W4', title: 'A card in progress', status: 'doing', assignee: 'cl-1' }]);
+  await f.hive.writeTasks([{ id: 'CARD-W4', title: 'A card in progress', status: 'doing', assignee: 'cl-1' }]);
   f.server.mailReminders = () => [{ entry: { id: 'old-1', from: 'jim-1', act: 'request', subject: 'please check', state: 'acted', epoch: 'e-old' }, ageMs: 3_600_000 }];
   const m = f.hive.send({ to: 'cl-1', act: 'inform', subject: 'live', body: 'a pending body '.repeat(40), card: 'CARD-W4' }, 'god-1');
   f.fire('cl-1', 'UserPromptSubmit', { prompt: 'go' });
@@ -729,7 +729,9 @@ test('§11.1 evidence (Codex): the rollout\'s developer-role input with the mark
   assert.equal(f.entryOf('cx-1', m.id).state, 'surfaced');
 });
 
-test('N1: after 2 consecutive unconfirmed surfacings an id is confirmed by latency alone (`latency-fallback`), logged mail-evidence-missing, with a UI notice; over real HTTP', async (t) => {
+// MAIL-POSITIVE-RECEIPT (1.1.108): over http the server's latency cannot see a stall before the read
+// (test/mail-positive-receipt-108.test.cjs), so it never confirms alone. Before: `latency-fallback`.
+test('N1 over real HTTP: after 2 consecutive unconfirmed surfacings an id is still NOT confirmed by latency alone; it stays surfacing, logged mail-evidence-missing (confirmed:false), with a UI notice, and the close re-surfaces it', async (t) => {
   const f = await floor(t, { providers: { 'cl-1': 'claude' } });
   const m = f.hive.send({ to: 'cl-1', act: 'inform', subject: 's', body: 'b' }, 'god-1');
   for (const e of ['x1', 'x2']) { f.hive.mail.claimSurfacing('cl-1', [m.id], e, 'UserPromptSubmit'); f.hive.mail.closeEpoch('cl-1', e, 'normal'); }
@@ -746,12 +748,54 @@ test('N1: after 2 consecutive unconfirmed surfacings an id is confirmed by laten
   });
   assert.ok(out.hookSpecificOutput.additionalContext.includes(`[hive-mail:${m.id}]`));
   assert.ok(out.hookSpecificOutput.additionalContext.includes('(re-delivered: this may already have been handled'));
-  for (let i = 0; i < 200 && f.entryOf('cl-1', m.id).state !== 'surfaced'; i++) await new Promise((r) => setTimeout(r, 5));
+  const missing = () => f.logRows().find((r) => r.kind === 'mail-evidence-missing' && r.ids.includes(m.id));
+  for (let i = 0; i < 400 && !missing(); i++) await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual({ evidence: missing()?.evidence, confirmed: missing()?.confirmed }, { evidence: 'claude-transcript', confirmed: false }, 'the reply flushed in time and the claim was settled: logged, not confirmed');
   const e = f.entryOf('cl-1', m.id);
-  assert.deepEqual({ state: e.state, method: e.confirmMethod }, { state: 'surfaced', method: 'latency-fallback' });
-  assert.ok(f.logRows().some((r) => r.kind === 'mail-evidence-missing' && r.ids.includes(m.id) && r.evidence === 'claude-transcript'));
+  assert.deepEqual({ state: e.state, method: e.confirmMethod }, { state: 'surfacing', method: undefined });
   const notice = f.hive.integrityIssues().find((i) => i.error === 'mail-evidence-missing');
   assert.ok(notice && notice.notice && !notice.quarantine, 'a UI notice through the hive:integrity banner');
+  assert.match(notice.notice, /stay unconfirmed and are shown to it again/);
+  // The turn ends with no evidence: back to the inbox, one more unconfirmed surfacing, not archived.
+  f.fire('cl-1', 'Stop', { session_id: 's' });
+  const back = f.entryOf('cl-1', m.id);
+  assert.deepEqual({ state: back.state, n: back.unconfirmedSurfacings }, { state: 'delivered', n: 3 });
+  assert.ok(fs.existsSync(path.join(f.hive.root(), 'agents', 'cl-1', 'inbox', `${m.id}.json`)), 'still in the inbox');
+});
+
+// MAIL-POSITIVE-RECEIPT (Jim MUST 1): the pipe KEEPS the N1 fallback. Its shim sends its own
+// elapsed time with the request, so the measure includes any wait before the read.
+test('N1 over the real pipe: after 2 consecutive unconfirmed surfacings an id IS confirmed by latency alone (`latency-fallback`), logged mail-evidence-missing (confirmed:true), with a UI notice; a shim that had already given up is not', async (t) => {
+  const f = await floor(t, { providers: { 'cx-1': 'codex', 'cx-2': 'codex' } });
+  const armed = (agentId) => {
+    const m = f.hive.send({ to: agentId, act: 'inform', subject: 's', body: 'b' }, 'god-1');
+    for (const e of ['x1', 'x2']) { f.hive.mail.claimSurfacing(agentId, [m.id], e, 'UserPromptSubmit'); f.hive.mail.closeEpoch(agentId, e, 'normal'); }
+    assert.equal(f.entryOf(agentId, m.id).unconfirmedSurfacings, 2);
+    return m;
+  };
+  const ctxOf = (out) => out?.hookSpecificOutput?.additionalContext ?? '';
+  const settledRow = async (kind, id) => { for (let i = 0; i < 400; i++) { const r = f.logRows().find((x) => x.kind === kind && x.ids.includes(id)); if (r) return r; await new Promise((res) => setTimeout(res, 5)); } return undefined; };
+
+  // In time: the shim reports 100 ms of its own; the reply flushes well inside the pipe limit.
+  const m = armed('cx-1');
+  const out = await pipeHook(f, { agent_id: 'cx-1', hook_event_name: 'UserPromptSubmit', prompt: 'go', turn_id: 'T1', shim_elapsed_ms: 100 });
+  assert.ok(ctxOf(out).includes(`[hive-mail:${m.id}]`), 'the mail was in the pipe reply');
+  const row = await settledRow('mail-evidence-missing', m.id);
+  assert.deepEqual({ evidence: row?.evidence, confirmed: row?.confirmed }, { evidence: 'codex-rollout', confirmed: true });
+  const e = f.entryOf('cx-1', m.id);
+  assert.deepEqual({ state: e.state, method: e.confirmMethod }, { state: 'surfaced', method: 'latency-fallback' });
+  const notice = f.hive.integrityIssues().find((i) => i.error === 'mail-evidence-missing');
+  assert.match(notice?.notice ?? '', /confirmed by hook timing instead/);
+
+  // The shim's own clock is what makes this safe: one that had already used its 5 s is LATE, and
+  // its mail is not confirmed, however fast the server answered.
+  const m2 = armed('cx-2');
+  const out2 = await pipeHook(f, { agent_id: 'cx-2', hook_event_name: 'UserPromptSubmit', prompt: 'go', turn_id: 'T1', shim_elapsed_ms: 6_000 });
+  assert.ok(ctxOf(out2).includes(`[hive-mail:${m2.id}]`));
+  const late = await settledRow('mail-hook-late', m2.id);
+  assert.equal(late?.transport, 'pipe');
+  assert.ok(late.latencyMs >= late.limitMs, JSON.stringify(late));
+  assert.notEqual(f.entryOf('cx-2', m2.id).state, 'surfaced', 'a late pipe reply never confirms');
 });
 
 /** The REAL AGY_HOOK_SHIM, run the way AGY runs it, against the REAL HookServer pipe. */

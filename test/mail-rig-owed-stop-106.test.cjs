@@ -27,10 +27,14 @@ const SPEC = [{ id: ID, flavour: 'codex', scenario: { manualTurns: true } }];
 const BEAT = { settle: false, holdWhileBusy: true, stepMs: 15_000, tries: 20 };
 
 const kinds = (rig, kind) => rig.transcript(ID).filter((r) => r.kind === kind);
+// diagnostic only: the mail rows of the rig plus the stub's own hook/cue records (hook-start = the POST was sent, hook = it returned, ms = its round trip, t = when the row was written)
+const stubDiag = async (rig) => `${await rig.diagnose(ID)}
+stub: ${rig.transcript(ID).filter((r) => /^(cue|cue-done|hook-start|hook|stop-blocked|turn-end)$/.test(r.kind)).map((r) => [r.kind, r.cue?.cue ?? r.cue ?? r.event, r.ms !== undefined ? `ms=${r.ms}` : undefined, `t=${r.t}`].filter((x) => x !== undefined).join(":")).join(" ")}`;
 async function cue(rig, c) {
   const n = kinds(rig, 'cue-done').length;
   rig.cue(ID, c);
-  await waitFor(() => kinds(rig, 'cue-done').length > n, { what: `cue ${c.cue} done` });
+  // diagnostic (FLAKE-MAIL-RIG-OWED-STOP-106-NOTOOLS-CUE-TIMEOUT-108): a timeout names the stub hook-start / hook rows
+  await waitFor(() => kinds(rig, 'cue-done').length > n, { what: `cue ${c.cue} done`, diag: () => stubDiag(rig) });
 }
 const owedRows = async (rig) => (await rig.rows('wake-stop')).filter((r) => r.agentId === ID && /^OWED_/.test(r.outcome));
 async function surface(rig, msg) {
@@ -39,6 +43,15 @@ async function surface(rig, msg) {
   return { m, turn: rig.contexts(ID).find((c) => c.ids.includes(m.id)).turn };
 }
 const request = (rig) => surface(rig, { act: 'request', subject: 'three steps', body: 'step 1, step 2, step 3, then send done' });
+// The human-input wait is a time window (owedStop.ts OWED_STOP_HUMAN_QUIET_MS) measured at the Stop
+// decision. A key typed before the stop cue ages by the whole cue -> fake agent -> Stop hook path, which
+// under suite load outlasted the window (MAIL-RIG-OWED-STOP-TIMEOUT-108): the Stop was blocked and the
+// manual turn never ended. So the key is armed here and typed (real pty HUMAN write) at the decision.
+// The window boundary itself (a key just inside / just past it) is pinned in codex-owed-stop-106.
+// off() disarms a key no decision consumed, so a case whose Stop never reaches decide cannot leak it
+// into the next case.
+const humanInput = (rig) => ({ on: () => rig.call('humanTypeAtStop', { id: ID, text: '\x15' }), off: () => rig.call('humanTypeAtStopClear', { id: ID }) });
+const HUMAN_QUIET_MS = Number(/OWED_STOP_HUMAN_QUIET_MS = ([\d_]+);/.exec(require('node:fs').readFileSync(require('node:path').join(__dirname, '../src/main/owedStop.ts'), 'utf8'))[1].replace(/_/g, ''));
 async function done(rig, reqId) {
   await cue(rig, { cue: 'reply', to: 'god-1', act: 'done', in_reply_to: reqId, subject: 'done', body: 'all three steps done' });
   await waitFor(async () => (await rig.entry(ID, reqId))?.repliedAt, { what: 'done routed' });
@@ -158,7 +171,7 @@ test('WAITS each suppression lets the Stop through with its own why; the setting
     ['picker', seam({ promptBlock: 'picker' })],
     ['exited', seam({ promptBlock: 'exited' })],
     ['draft', { on: () => rig.call('humanType', { id: ID, text: 'abc' }), off: () => rig.call('humanType', { id: ID, text: '\x15' }) }],
-    ['human-input', { on: () => rig.call('humanType', { id: ID, text: '\x15' }), off: async () => {} }],
+    ['human-input', humanInput(rig)],
     ['off', { on: () => rig.call('owedStopSetting', { setting: { codex: false } }), off: () => rig.call('owedStopSetting', { setting: undefined }) }],
     ['outgoing-request', { on: async () => {
       await cue(rig, { cue: 'reply', to: 'god-1', act: 'request', subject: 'need input', body: 'which db?' });
@@ -183,4 +196,20 @@ test('WAITS each suppression lets the Stop through with its own why; the setting
   assert.equal(kinds(rig, 'stop-blocked').length, 0, 'no wait was blocked');
   assert.equal(rig.turnEnds(ID).length, cases.length, 'one Stop per turn, each went through');
   t.diagnostic(`WAITS ${seen.length} turns, 0 blocked: ${seen.join(', ')}`);
+});
+
+test('WAITS human-input holds however slow the Stop path is (a Stop past the quiet window after the case is armed)', T, async (t) => {
+  const rig = await startRig(t);
+  await rig.setup(SPEC);
+  const { m: req } = await request(rig);
+  await cue(rig, { cue: 'tool' });
+  const before = (await owedRows(rig)).length;
+  const stops = rig.hooks(ID, 'Stop').length;
+  await humanInput(rig).on();
+  // A Stop path slower than the window, as the loaded suite produced.
+  await new Promise((r) => setTimeout(r, HUMAN_QUIET_MS + 300));
+  await cue(rig, { cue: 'stop' });
+  await waitFor(() => rig.hooks(ID, 'Stop').length > stops && (kinds(rig, 'stop-blocked').length > 0 || rig.turnEnds(ID).length === 1), { what: 'the Stop decided' });
+  assert.equal(kinds(rig, 'stop-blocked').length, 0, `the human-input Stop was blocked: the key aged past ${HUMAN_QUIET_MS} ms before the decision`);
+  assert.deepEqual((await owedRows(rig)).slice(before).map((r) => [r.outcome, r.why, r.ids]), [['OWED_NOT_BLOCKED', 'human-input', [req.id]]]);
 });

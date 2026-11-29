@@ -13,6 +13,19 @@
  *   - a root-handle patched and rebuilt node-pty (tools/patch-node-pty-root-handle.cjs,
  *     postinstall): pty-hold-nodepty-handoff red in 10 tests on a junction into an older tree.
  *     Reported, never filled here: it needs the tree's own `npm ci`.
+ *   - the OpenConsole pair in node_modules/node-pty/build/Release/conpty/ (WORKTREE-SETUP-OPENCONSOLE-
+ *     STAGE-CHECK-108): a tree installed before PTY-CONHOST-ORPHAN-OWNER-DEATH has none, this tool
+ *     called it complete, and every real-PTY test failed 'Cannot find conpty.dll'. Checked byte for
+ *     byte against the pins, and filled by the tree's own tools/stage-node-pty-openconsole.cjs from
+ *     node-pty's third_party folder (pinned bytes only; never through a link into another tree).
+ *   - the gitignored embedding model resources/models/<dir>/ (WORKTREE-SETUP-MODEL-108): the
+ *     claims drill failed after 350 s on 'missing model (onnx/model.onnx)' in a tree this tool had
+ *     called complete. Every file must match its SHA-256 in resources/models/native-memory-manifest.json
+ *     (a missing or corrupt file is a gap). It is filled by scripts/fetch-memory-model.cjs --from
+ *     the first VERIFIED local source: --copy-from <tree>/resources/models/<dir>, MUNDER_MODEL_CACHE,
+ *     then <dir of this tree>/release-cache/models/<dir> (npm run cut:prune -- --seed-cache). This
+ *     tool never downloads: with no verified source the gap stays and names the fix. A base with no
+ *     manifest (from before NATIVE-MEMORY) has no model gap.
  *
  *   node tools/worktree-setup.cjs [--copy-from <built tree>]   fill the gaps, then re-check
  *   node tools/worktree-setup.cjs --check                       report only (exit 1 on a gap)
@@ -43,7 +56,7 @@ const { spawnSync } = require('node:child_process');
 
 const REPO = path.join(__dirname, '..');
 const NATIVES = [
-  { id: 'fs-handle', dir: 'resources/fs-handle', out: 'resources/fs-handle/bin/guppy_fs_handle.node', build: 'tools/build-fs-handle.cjs', platforms: ['win32', 'darwin'] },
+  { id: 'fs-handle', dir: 'resources/fs-handle', out: 'resources/fs-handle/bin/guppy_fs_handle.node', build: 'tools/build-fs-handle.cjs', platforms: ['win32', 'darwin', 'linux'] },
   { id: 'heavyjob', dir: 'resources/heavyjob', out: 'resources/heavyjob/bin/guppy-heavyjob.exe', build: 'tools/build-heavyjob.cjs', platforms: ['win32'] }
 ];
 const ADDON = path.join('node_modules', '@xterm', 'addon-webgl');
@@ -51,7 +64,14 @@ const XTERM_PATCH = 'tools/patch-xterm-webgl-font.cjs';
 const NODE_PTY = path.join('node_modules', 'node-pty');
 const NODE_PTY_PATCH = 'tools/patch-node-pty-root-handle.cjs';
 const NODE_PTY_BINARY = path.join(NODE_PTY, 'build', 'Release', 'conpty.node');
+// What a conpty.node built from the patched source carries: the handoff's import, and the name the
+// close on exit exports (CLOSE_MARKER in tools/node-pty-race-fix-pins.cjs).
+const NODE_PTY_BINARY_MARKS = ['DuplicateHandle', 'guppyClosesPseudoConsoleOnExit'];
+// WORKTREE-SETUP-OPENCONSOLE-STAGE-CHECK-108: the OpenConsole pair every PTY runs on (ORPHAN option A).
+const OPENCONSOLE_STAGE = 'tools/stage-node-pty-openconsole.cjs';
 const STAMP = '.worktree-setup.json';
+const MODEL_MANIFEST = 'resources/models/native-memory-manifest.json';
+const MODEL_FETCH = 'scripts/fetch-memory-model.cjs';
 
 function isLink(p) { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } }
 
@@ -169,9 +189,162 @@ function nodePtyState(root, { platform = process.platform, spawnSyncFn = spawnSy
   const r = spawnSyncFn(process.execPath, [tool, '--check', '--root', np], { encoding: 'utf8', windowsHide: true });
   if (r.status !== 0) return { ok: false, shared, problem: `${NODE_PTY} is not PTY-HOLD-NODEPTY-HANDOFF patched${fix}` };
   const binary = path.join(root, NODE_PTY_BINARY);
-  const rebuilt = fs.existsSync(binary) && fs.readFileSync(binary).includes('DuplicateHandle');
+  // The handoff imports DuplicateHandle; the close on exit (PTY-CONHOST-LEAK-NATIVE) exports a name.
+  const bytes = fs.existsSync(binary) ? fs.readFileSync(binary) : null;
+  const rebuilt = !!bytes && NODE_PTY_BINARY_MARKS.every((mark) => bytes.includes(mark));
   if (!rebuilt) return { ok: false, shared, problem: `${NODE_PTY_BINARY} was not rebuilt from the patched source${fix}` };
   return { ok: true };
+}
+
+/**
+ * WORKTREE-SETUP-OPENCONSOLE-STAGE-CHECK-108: is the pinned OpenConsole pair staged in this tree's
+ * node-pty (build/Release/conpty/)? conpty.cc loads conpty.dll from there, so without it every
+ * real-PTY test fails 'Cannot find conpty.dll'. A tree installed before ORPHAN has none, and the
+ * check said complete. The tree's own stage tool does the byte check against the pins; a base from
+ * before that tool has no gap.
+ */
+function openConsoleState(root, { platform = process.platform, env = process.env } = {}) {
+  const tool = path.join(root, OPENCONSOLE_STAGE);
+  const np = path.join(root, NODE_PTY);
+  if (platform !== 'win32' || !fs.existsSync(tool) || !fs.existsSync(np)) return { ok: true };
+  const shared = !resolvesInside(np, root);
+  const fix = shared
+    ? " (it resolves into another tree; a shared node_modules needs this tree's own npm ci)"
+    : ` (node tools/worktree-setup.cjs stages it with ${OPENCONSOLE_STAGE})`;
+  const S = require(tool);
+  const arch = S.targetArch(env);
+  if (!arch) return { ok: false, shared, problem: `no pinned OpenConsole for arch ${env.npm_config_arch || process.arch}` };
+  const bad = S.checkStaged(np, arch);
+  if (!bad.length) return { ok: true };
+  return { ok: false, shared, problem: `the OpenConsole pair is not staged, so real-PTY tests fail 'Cannot find conpty.dll': ${bad.join('; ')}${fix}` };
+}
+
+/**
+ * Stage the pair with the tree's own stage tool (it copies from node-pty's third_party folder only
+ * bytes that match the pins). Refuses, having written nothing, when any level of the target resolves
+ * out of the tree. A failed stage is logged and the gap stays: never a tree called complete.
+ */
+function fillOpenConsole(root, { env = process.env, log = console.log } = {}) {
+  const S = require(path.join(root, OPENCONSOLE_STAGE));
+  const np = path.join(root, NODE_PTY);
+  const target = S.stagedDir(np);
+  const levels = [path.join(root, 'node_modules'), np, path.join(np, 'build'), path.join(np, 'build', 'Release'), target];
+  const outside = levels.find((p) => (isLink(p) || fs.existsSync(p)) && !resolvesInside(p, root));
+  if (outside) { log(`[worktree-setup] openconsole: refusing to write ${target}: ${outside} resolves outside ${root}`); return false; }
+  try {
+    S.stage(np, S.targetArch(env));
+  } catch (e) {
+    log(`[worktree-setup] openconsole: staging failed: ${e.message}`);
+    return false;
+  }
+  log(`[worktree-setup] ${path.relative(root, target)}: OpenConsole pair staged from node-pty's third_party (pinned bytes)`);
+  return true;
+}
+
+/** A manifest path that stays under its folder: '/'-separated plain names, with no empty, '.' or
+ *  '..' segment, no backslash and no drive or stream colon (so never absolute). */
+function plainRel(rel) {
+  return typeof rel === 'string' && rel !== '' && !/[\\:\0]/.test(rel) && rel.split('/').every((s) => s !== '' && s !== '.' && s !== '..');
+}
+
+/**
+ * The manifest's model section, or { error } when the tree's manifest cannot be used; null = no
+ * manifest. model.dir and every file key must be plain relative paths (Jim NIT on b1696d6d): the
+ * link check skips a level that does not exist yet, so a '..' would send the fetch out of the
+ * model folder.
+ */
+function readModelManifest(root) {
+  const p = path.join(root, MODEL_MANIFEST);
+  if (!fs.existsSync(p)) return null;
+  let j;
+  try { j = JSON.parse(fs.readFileSync(p, 'utf8')); } catch (e) { return { error: `${MODEL_MANIFEST} is unreadable: ${e.message}` }; }
+  const m = j && j.model;
+  if (!m || typeof m.dir !== 'string' || !m.dir || !m.files || typeof m.files !== 'object' || !Object.keys(m.files).length) return { error: `${MODEL_MANIFEST} has no model.dir/model.files` };
+  if (!plainRel(m.dir)) return { error: `${MODEL_MANIFEST}: model.dir ${JSON.stringify(m.dir)} is not a plain relative path` };
+  const bad = Object.keys(m.files).find((rel) => !plainRel(rel));
+  if (bad !== undefined) return { error: `${MODEL_MANIFEST}: model.files key ${JSON.stringify(bad)} is not a plain relative path` };
+  return { manifest: j, dir: m.dir };
+}
+
+/** Every manifest file of the model under `dir` against its pinned SHA-256 (the cut prune's own check). */
+function verifyModelDir(dir, manifest) {
+  return require('../scripts/release-worktrees.cjs').verifyModel(dir, manifest);
+}
+
+/** verifyModelDir, but a file that cannot be read (EISDIR, EBUSY, EPERM) is a failed check, not a throw. */
+function safeVerify(dir, manifest) {
+  try { return verifyModelDir(dir, manifest); } catch (e) { return { ok: false, why: `cannot read it (${e.code || e.message})` }; }
+}
+
+/**
+ * The first level of the model target that resolves out of `root`, or null: resources/, models/,
+ * the model dir, then each manifest file's folders and the file itself (Jim NIT on 3c5ca488: old
+ * setups junctioned onnx/ to another tree, and checking only the nearest existing ancestor wrote
+ * through it). A link whose target cannot be resolved counts as outside.
+ */
+function modelLevelOutside(root, own, manifest) {
+  const levels = [path.join(root, 'resources'), path.join(root, 'resources', 'models'), own];
+  for (const rel of Object.keys(manifest.model.files)) {
+    const parts = rel.split('/');
+    for (let i = 1; i <= parts.length; i++) levels.push(path.join(own, ...parts.slice(0, i)));
+  }
+  for (const p of levels) {
+    const link = isLink(p);
+    if (!link && !fs.existsSync(p)) continue;
+    if (link) { try { fs.realpathSync.native(p); } catch { return p; } }
+    if (!resolvesInside(p, root)) return p;
+  }
+  return null;
+}
+
+/** WORKTREE-SETUP-MODEL-108: is resources/models/<dir>/ the manifest's model, file for file? */
+function modelState(root) {
+  const m = readModelManifest(root);
+  if (m === null) return { ok: true };
+  if (m.error) return { ok: false, problem: m.error };
+  const rel = `resources/models/${m.dir}`;
+  const v = safeVerify(path.join(root, rel), m.manifest);
+  if (v.ok) return { ok: true };
+  return { ok: false, problem: `${rel} is not the manifest's model (${v.why}); fill it with node tools/worktree-setup.cjs --copy-from <tree with the model>, or MUNDER_MODEL_CACHE=<verified model dir> (this tool never downloads)` };
+}
+
+/** The local places a verified model may come from, in order. Never a download. */
+function modelSources(root, dir, { copyFrom, env = process.env, releaseCache } = {}) {
+  const cache = releaseCache === undefined ? path.join(path.dirname(path.resolve(root)), 'release-cache', 'models') : releaseCache;
+  const out = [];
+  if (copyFrom) out.push({ from: '--copy-from', dir: path.join(copyFrom, 'resources', 'models', dir) });
+  if (env.MUNDER_MODEL_CACHE) out.push({ from: 'MUNDER_MODEL_CACHE', dir: path.resolve(env.MUNDER_MODEL_CACHE) });
+  if (cache) out.push({ from: 'release-cache', dir: path.join(cache, dir) });
+  return out;
+}
+
+/**
+ * Fill the model gap: scripts/fetch-memory-model.cjs --from the first source whose every file
+ * verifies (the script checks each digest again as it copies). Returns false, having spawned
+ * nothing, when no source verifies or the target resolves out of the tree.
+ */
+function fillModel(root, { copyFrom, env = process.env, releaseCache, spawnSyncFn = spawnSync, log = console.log } = {}) {
+  const m = readModelManifest(root);
+  if (!m || m.error) { log(`[worktree-setup] model: ${m ? m.error : 'no manifest'}; nothing to fill`); return false; }
+  const fetch = path.join(root, MODEL_FETCH);
+  if (!fs.existsSync(fetch)) { log(`[worktree-setup] model: ${MODEL_FETCH} is missing in this tree`); return false; }
+  // every level of the target must be this tree's own: never write through a link at any depth
+  const own = path.join(root, 'resources', 'models', m.dir);
+  const outside = modelLevelOutside(root, own, m.manifest);
+  if (outside) { log(`[worktree-setup] model: refusing to write ${own}: ${outside} resolves outside ${root}`); return false; }
+  const tried = [];
+  for (const s of modelSources(root, m.dir, { copyFrom, env, releaseCache })) {
+    if (path.resolve(s.dir) === path.resolve(own)) continue;
+    const v = safeVerify(s.dir, m.manifest);
+    if (!v.ok) { tried.push(`${s.from} ${s.dir}: ${v.why}`); continue; }
+    // the source dir is passed explicitly, so the script has no path to a download
+    const r = spawnSyncFn(process.execPath, [fetch, '--from', s.dir], { cwd: root, encoding: 'utf8', windowsHide: true });
+    if (r.status !== 0) throw new Error(`[worktree-setup] ${MODEL_FETCH} --from ${s.dir} failed (${r.status}): ${String(r.stderr || r.stdout || '').trim()}`);
+    log(`[worktree-setup] resources/models/${m.dir}: copied from ${s.from} ${s.dir} (every file = manifest)`);
+    return true;
+  }
+  log(`[worktree-setup] model: no verified local source${tried.length ? ` (${tried.join('; ')})` : ''}; not downloading`);
+  return false;
 }
 
 /** Every gap that would make the suite wrong in this tree: [{ id, problem }]. */
@@ -186,6 +359,10 @@ function inspect(root = REPO, { platform = process.platform, spawnSyncFn = spawn
   if (!x.ok) gaps.push({ id: 'xterm', problem: x.problem });
   const p = nodePtyState(root, { platform, spawnSyncFn });
   if (!p.ok) gaps.push({ id: 'node-pty', problem: p.problem });
+  const oc = openConsoleState(root, { platform });
+  if (!oc.ok) gaps.push({ id: 'openconsole', shared: oc.shared, problem: oc.problem });
+  const mo = modelState(root);
+  if (!mo.ok) gaps.push({ id: 'model', problem: mo.problem });
   return gaps;
 }
 
@@ -250,10 +427,12 @@ function fillNative(n, root, { copyFrom, spawnSyncFn = spawnSync, log = console.
 }
 
 /** Fill every gap inspect() reports; returns the gaps left afterwards. */
-function setup(root = REPO, { copyFrom, platform = process.platform, spawnSyncFn = spawnSync, log = console.log } = {}) {
+function setup(root = REPO, { copyFrom, platform = process.platform, spawnSyncFn = spawnSync, log = console.log, env = process.env, releaseCache } = {}) {
   for (const gap of inspect(root, { platform, spawnSyncFn })) {
     if (gap.id === 'xterm') { if (fs.existsSync(path.join(root, ADDON))) localizeXterm(root, { spawnSyncFn, log }); continue; }
     if (gap.id === 'node-pty') continue; // report only: see nodePtyState
+    if (gap.id === 'openconsole') { if (!gap.shared) fillOpenConsole(root, { env, log }); else log(`[worktree-setup] openconsole: ${NODE_PTY} resolves into another tree; not staging (give this tree its own npm ci)`); continue; }
+    if (gap.id === 'model') { fillModel(root, { copyFrom, env, releaseCache, spawnSyncFn, log }); continue; }
     fillNative(NATIVES.find((n) => n.id === gap.id), root, { copyFrom, spawnSyncFn, log });
   }
   return inspect(root, { platform, spawnSyncFn });
@@ -276,7 +455,13 @@ function teardown(root = REPO, { log = console.log } = {}) {
 
 /** run-tests.cjs gate: 0 = go, 2 = refuse. On the opt-out, the gap ids are pushed to `optedOut`. */
 function preflight({ root = REPO, env = process.env, log = (l) => process.stderr.write(`${l}\n`), inspectFn = inspect, optedOut = [] } = {}) {
-  const gaps = inspectFn(root);
+  // a check that throws refuses cleanly (2), never a crash of run-tests (Jim NIT on 3c5ca488)
+  let gaps;
+  try { gaps = inspectFn(root); } catch (e) {
+    log(`[test-runner] TREE CHECK FAILED: ${e.message}`);
+    log('[test-runner] this tree cannot be checked; fix it with: node tools/worktree-setup.cjs [--copy-from <built tree>]');
+    return 2;
+  }
   if (!gaps.length) return 0;
   for (const g of gaps) log(`[test-runner] TREE GAP ${g.id}: ${g.problem}`);
   if (env.GUPPY_ALLOW_INCOMPLETE_TREE === '1') {
@@ -291,7 +476,7 @@ function preflight({ root = REPO, env = process.env, log = (l) => process.stderr
 /** The line run-tests.cjs repeats after its summary on an opted-out run. */
 function optOutLine(ids) { return `[test-runner] INCOMPLETE TREE (opt-out): ${ids.join(', ')}`; }
 
-module.exports = { NATIVES, ADDON, NODE_PTY, NODE_PTY_PATCH, NODE_PTY_BINARY, nodePtyState, STAMP, buildStamp, inspect, optOutLine, sourcesDigest, readStamp, linksUnder, setup, preflight, teardown, localizeXterm, sameSources, sourceDigests, resolvesInside };
+module.exports = { NATIVES, ADDON, NODE_PTY, NODE_PTY_PATCH, NODE_PTY_BINARY, NODE_PTY_BINARY_MARKS, nodePtyState, OPENCONSOLE_STAGE, openConsoleState, fillOpenConsole, MODEL_MANIFEST, MODEL_FETCH, modelState, modelSources, fillModel, modelLevelOutside, STAMP, buildStamp, inspect, optOutLine, sourcesDigest, readStamp, linksUnder, setup, preflight, teardown, localizeXterm, sameSources, sourceDigests, resolvesInside };
 
 if (require.main === module) {
   const argv = process.argv.slice(2);

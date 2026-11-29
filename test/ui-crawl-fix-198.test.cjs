@@ -42,6 +42,9 @@ const C = loadTs(CAP);
 const A = loadTs(AJ);
 const S = loadTs(SW);
 const B = loadTs(BS);
+// ASYNC-RENAME-POSIX-107: the quit-race cases park and fail the plain fs/promises rename, which on Windows
+// is now the fallback. The addon's rename is switched off here; async-rename-posix-107 covers it.
+A.__setRenameAddonForTest(null);
 
 const between = (src, from, to) => {
   const a = src.indexOf(from);
@@ -278,6 +281,7 @@ const K = {
   /** q (Jim's U2): a rename that fails EPERM and retries re-asks the commit check, so a saveNow that ran
    *  during the backoff wins over the retry. */
   async retryRecheck(mod = A) {
+    mod.__setRenameAddonForTest(null);   // a mutated copy of the module has its own addon slot
     const d = tmp('qretry');
     const real = fsp.rename;
     try {
@@ -422,9 +426,9 @@ const MUTANTS = [
   { name: 'q4 in-flight writes are not counted', file: CAP, from: '    this.inFlight++;\n', to: '', k: K.quitJoin },
   { name: 'q4 the join is unbounded', file: CAP, from: 'timer = setTimeout(resolve, capMs);', to: 'timer = setTimeout(() => undefined, capMs);', k: K.quitJoin },
   { name: 'q4 will-quit does not join', file: 'src/main/index.ts', from: '    capacityStore.settleQuit(CAPACITY_QUIT_JOIN_MS).catch(() => undefined)\n', to: '', k: K.indexWiring, text: true },
-  { name: 'U2 the commit is checked on the first attempt only', file: AJ, from: 'if (commit && !commit()) { await rm(tmp, { force: true }); return false; }', to: 'if (attempt === 0 && commit && !commit()) { await rm(tmp, { force: true }); return false; }', k: K.retryRecheck },
+  { name: 'U2 the commit is checked on the first attempt only', file: AJ, from: 'if (commit && !(await commit())) { await rm(tmp, { force: true }); return false; }', to: 'if (attempt === 0 && commit && !(await commit())) { await rm(tmp, { force: true }); return false; }', k: K.retryRecheck },
   { name: 'U5 patchFleetAgent mutates the live row', file: HIVE, from: '      const next = { ...row };\n', to: '      const next = row;\n', k: K.cloneRow },
-  { name: 'q the commit check is skipped', file: AJ, from: 'if (commit && !commit()) { await rm(tmp, { force: true }); return false; }', to: '', k: K.commitGate },
+  { name: 'q the commit check is skipped', file: AJ, from: 'if (commit && !(await commit())) { await rm(tmp, { force: true }); return false; }', to: '', k: K.commitGate },
   { name: 's the map is not capped', file: SW, from: 'this.sync.size < SYNC_TARGETS_MAX ? key', to: 'true ? key', k: K.syncBounded },
   { name: 's old minutes are kept', file: SW, from: 'if (minute !== this.syncMinute) { this.sync.clear(); this.syncMinute = minute; }', to: 'this.syncMinute = minute;', k: K.syncBounded },
   { name: 's a row carries every target', file: SW, from: '.slice(0, STALL_ROW_SYNC);', to: ';', k: K.syncBounded },

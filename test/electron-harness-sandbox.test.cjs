@@ -1,5 +1,8 @@
 'use strict';
 require('./tools/own-job.cjs');
+// MUTANT-JOURNAL-GATE (god 5cc045/ed8032): this suite loads a file a census mutates in place (one load-ts never sees);
+// refuse a tree a killed census left mutated, before anything is read.
+require('./tools/mutant-runner-helper.cjs').gate(__filename);
 
 /**
  * THE HARNESS LEAVES NOTHING BEHIND - and says so loudly when it cannot help it.
@@ -25,6 +28,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const run = require('./electron-harness/run.cjs');
 const { readSource } = require('./read-source.cjs');
+const { nodeEnv } = require('./tools/node-env.cjs');
 
 const privateRoot = () => fs.mkdtempSync(path.join(os.tmpdir(), 'l0-leakcheck-'));
 
@@ -62,7 +66,7 @@ test('a child that refuses to run without --sandbox: the parent, and only the pa
 function holdDirectory(dir) {
   // The child SAYS when it is up, from inside the directory. Waiting for the `spawn` event
   // alone was not enough under a parallel full-suite run: the removal sometimes won the race.
-  const child = spawn(process.execPath, ['-e', "process.stdout.write(process.cwd()); setInterval(() => {}, 1000)"], { cwd: dir, stdio: ['ignore', 'pipe', 'ignore'] });
+  const child = spawn(process.execPath, ['-e', "process.stdout.write(process.cwd()); setInterval(() => {}, 1000)"], { cwd: dir, env: nodeEnv(), stdio: ['ignore', 'pipe', 'ignore'] });
   return new Promise((resolve, reject) => {
     child.once('error', reject);
     child.stdout.once('data', () => resolve(child));
@@ -140,4 +144,110 @@ test('MUTANT CENSUS (run.cjs): every mutant applies exactly once and is killed',
       assert.match(died.message, mutant.dies, `"${mutant.name}" died at the wrong place`);
     });
   }
+});
+
+/**
+ * HARNESS-RUN-AS-NODE-ENV-LEAK-108: a harness child is a REAL Electron app, whatever runs the test.
+ *
+ * The suite's Electron leg runs each test file as 'ELECTRON_RUN_AS_NODE=1 electron.exe --test'.
+ * The launchers spread process.env into the child, so the child started as plain Node, had no
+ * 'app', and died at isolate-paths.cjs (app.setPath) with 'harness produced no result (exit 1)'.
+ * These cells set the key in THIS process for one run, so plain node shows the defect too.
+ */
+const RUN_AS_NODE = 'ELECTRON_RUN_AS_NODE';
+const { appEnv } = require('./electron-harness/electron-bin.cjs');
+
+/** Run fn with process.env[RUN_AS_NODE] = '1', then put back exactly what was there. */
+async function withRunAsNodeSet(fn) {
+  const had = Object.prototype.hasOwnProperty.call(process.env, RUN_AS_NODE);
+  const was = process.env[RUN_AS_NODE];
+  process.env[RUN_AS_NODE] = '1';
+  try { return await fn(); } finally {
+    if (had) process.env[RUN_AS_NODE] = was; else delete process.env[RUN_AS_NODE];
+  }
+}
+
+test('appEnv: a copy of the env without ELECTRON_RUN_AS_NODE; the caller\'s object is left alone', () => {
+  const given = { PATH: 'p', [RUN_AS_NODE]: '1', MUNDER_DEV: '' };
+  const out = appEnv(given);
+  assert.deepEqual(out, { PATH: 'p', MUNDER_DEV: '' });
+  assert.deepEqual(given, { PATH: 'p', [RUN_AS_NODE]: '1', MUNDER_DEV: '' }, 'the input is not edited');
+  assert.equal(RUN_AS_NODE in appEnv({ PATH: 'p' }), false, 'nothing is added when the key is absent');
+  const mine = withRunAsNodeSet(() => appEnv());
+  return mine.then((env) => {
+    assert.equal(RUN_AS_NODE in env, false, 'the default is process.env, without the key');
+    assert.equal(env.PATH, process.env.PATH);
+  });
+});
+
+test('a scenario run still reports when this process has ELECTRON_RUN_AS_NODE=1 (the Electron leg)', async () => {
+  const root = privateRoot();
+  try {
+    const r = await withRunAsNodeSet(() => run.runScenario(
+      path.join(__dirname, 'electron-harness', 'scenarios', 'render-capabilities.ts'), { tempRoot: root, timeoutMs: 60_000 }));
+    assert.equal(r.ok, true, `the child ran the scenario as an Electron app: ${r.error ?? ''}`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a test\'s own opts.env cannot put ELECTRON_RUN_AS_NODE back into the harness child', async () => {
+  const root = privateRoot();
+  try {
+    const r = await run.runScenario(
+      path.join(__dirname, 'electron-harness', 'scenarios', 'render-capabilities.ts'),
+      { tempRoot: root, timeoutMs: 60_000, env: { [RUN_AS_NODE]: '1' } });
+    assert.equal(r.ok, true, `the child ran the scenario as an Electron app: ${r.error ?? ''}`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('an IPC-order run still reports when this process has ELECTRON_RUN_AS_NODE=1 (run.cjs\'s second launcher)', async () => {
+  const root = privateRoot();
+  try {
+    const r = await withRunAsNodeSet(() => run.runIpcOrder({ phase1: 5, phase2: 5, phase3: 1, tempRoot: root }));
+    assert.equal(typeof r, 'object', 'the child ran the experiment as an Electron app and printed its result');
+    assert.notEqual(r, null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** Files that take the harness binary's path but never start a child with it. */
+const TAKES_THE_PATH_ONLY = ['test/electron-fuses.test.cjs', 'test/electron-view-self-heal-198.test.cjs', 'test/tools/claims90-search.cjs'];
+/** What a launcher must show: appEnv (a real app), an explicit delete (a real app), or the key set to '1' (Node on purpose). */
+const SAYS_WHICH = /\bappEnv\(|delete env\.ELECTRON_RUN_AS_NODE\b|ELECTRON_RUN_AS_NODE: '1'/;
+
+test('THE TREE: every file that launches the harness Electron binary says whether its child is an app or Node', () => {
+  const testDir = __dirname;
+  const users = [];
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (e.name === 'node_modules' || e.name.startsWith('.')) continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) walk(full);
+      else if (e.name.endsWith('.cjs') && /\bharnessElectron\(/.test(fs.readFileSync(full, 'utf8'))) {
+        users.push(`test/${path.relative(testDir, full).split(path.sep).join('/')}`);
+      }
+    }
+  };
+  walk(testDir);
+  const self = 'test/electron-harness-sandbox.test.cjs';
+  const definesIt = 'test/electron-harness/electron-bin.cjs';
+  for (const exempt of TAKES_THE_PATH_ONLY) assert.ok(users.includes(exempt), `${exempt} no longer names harnessElectron: drop it from TAKES_THE_PATH_ONLY`);
+  const launchers = users.filter((f) => f !== self && f !== definesIt && !TAKES_THE_PATH_ONLY.includes(f));
+  assert.ok(launchers.includes('test/electron-harness/run.cjs') && launchers.length >= 5,`the walk found the launchers: ${launchers.join(', ')}`);
+  // PER LAUNCH, not per file (Jim): run.cjs has two launchers, and one wrapped site must not
+  // cover for the other. Each harnessElectron( call must be matched by one statement of intent.
+  // The count is a FLOOR, not a pairing (Jim): it proves a file says which at least as often as
+  // it launches, not that each statement sits on its own launch. The live cells bind run.cjs's two.
+  const count = (text, re) => (text.match(new RegExp(re.source, 'g')) || []).length;
+  const silent = launchers
+    .map((f) => ({ f, launches: count(readSource(f), /\bharnessElectron\(/), says: count(readSource(f), SAYS_WHICH) }))
+    .filter((x) => x.says < x.launches)
+    .map((x) => `${x.f}: ${x.launches} launch(es), ${x.says} say which`);
+  assert.deepEqual(silent, [],
+    'A LAUNCHER OF THE HARNESS ELECTRON BINARY THAT MAY HAND ITS CHILD ELECTRON_RUN_AS_NODE: under the Electron leg the child starts as plain Node and never reports. '
+    + 'Wrap the child env in appEnv() (test/electron-harness/electron-bin.cjs), or set the key to \'1\' when Node is meant.');
 });

@@ -25,7 +25,7 @@ const src = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
 const code = (p) => src(p).replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
 
 /** A recorder on fake timers and a fake histogram (values in ns, as Node reports them). */
-function rig({ origin = 1_000_000, startAt = origin + 500, windowMs } = {}) {
+function rig({ origin = 1_000_000, startAt = origin + 500, windowMs, Ctor = StartupTiming } = {}) {
   let now = startAt;
   const rows = [];
   // `timeout` is the stop timer; `probe` the latest blind-tick probe (STARTUP_BLIND_PROBE_MS), apart
@@ -33,7 +33,7 @@ function rig({ origin = 1_000_000, startAt = origin + 500, windowMs } = {}) {
   const hist = { enabled: false, max: 0, p99: 0, resets: 0,
     enable() { this.enabled = true; }, disable() { this.enabled = false; },
     reset() { this.resets++; this.max = 0; this.p99 = 0; }, percentile(p) { assert.equal(p, 99); return this.p99; } };
-  const rec = new StartupTiming({
+  const rec = new Ctor({
     origin, now: () => now, log: (r) => rows.push(r), histogram: () => hist, windowMs,
     setInterval: (fn, ms) => { timers.interval = { fn, ms }; return 'I'; },
     clearInterval: (h) => timers.cleared.push(h),
@@ -145,6 +145,44 @@ test('(1) LOAD-FLAKES-105: a block in the blind tick after a reset (the probe fi
   assert.equal(r.rows.find((x) => x.ev === 'end').loopWorstMs, 400);
 });
 
+test('(1) STARTUP-TIMING-162: stop folds an overdue pending blind probe into its final sample, at that sample\'s first clock read', () => {
+  const r = rig();
+  r.rec.start();
+  r.tick(12); // reset arms the next probe for t=520 ms after process start
+  r.advance(STARTUP_BLIND_PROBE_MS + 400); // the event loop was blocked; its probe callback has not run yet
+  r.rec.stop(); // the stop timer wins the timers turn and must not lose that blind interval
+  const loop = r.rows.find((x) => x.ev === 'loop');
+  const end = r.rows.find((x) => x.ev === 'end');
+  assert.deepEqual(loop.maxMs, [12, 400]);
+  assert.equal(end.loopWorstMs, 400);
+  assert.equal(end.loopWorstT, 1920, 'the final sample uses its own first clock read, not the prior sample or probe due time');
+});
+
+test('(1) STARTUP-TIMING-162 MUTANTS: removing the final fold, making it every-sample, or ignoring pending state dies', () => {
+  const source = src('src/main/startupTiming.ts').replace(/\r\n/g, '\n');
+  const make = (from, to) => {
+    assert.equal(source.split(from).length - 1, 1, `one mutation target: ${from}`);
+    return loadTs.fromText('src/main/startupTiming.ts', source.replace(from, to)).StartupTiming;
+  };
+  const finalFoldGone = make('Number.isFinite(pendingProbeLate) && pendingProbeLate > 0 ? pendingProbeLate : 0', '0');
+  const everySample = make('final && this.probeTimer !== null && this.probeDue !== null', 'this.probeTimer !== null && this.probeDue !== null');
+  const ignoresPending = make('final && this.probeTimer !== null && this.probeDue !== null', 'final && this.probeDue !== null');
+  const finalScenario = (Ctor) => {
+    const r = rig({ Ctor });
+    r.rec.start(); r.tick(12); r.advance(420); r.rec.stop();
+    return r.rows.find((x) => x.ev === 'end');
+  };
+  assert.notEqual(finalScenario(finalFoldGone).loopWorstMs, 400, 'without the final fold the late probe disappears');
+  assert.notEqual(finalScenario(everySample).loopWorstMs, 400, 'folding a pending probe in the ordinary sample misattributes it');
+  const real = rig();
+  real.rec.start(); real.advance(STARTUP_BLIND_PROBE_MS); real.timers.probe.fn(); real.advance(400); real.rec.stop();
+  assert.equal(real.rows.find((x) => x.ev === 'end').loopWorstMs, 0, 'the real recorder does not fold an on-time fired probe at stop');
+  const r = rig({ Ctor: ignoresPending });
+  // A fired on-time probe leaves its due timestamp behind; only its pending timer distinguishes it from an overdue one.
+  r.rec.start(); r.advance(STARTUP_BLIND_PROBE_MS); r.timers.probe.fn(); r.advance(400); r.rec.stop();
+  assert.equal(r.rows.find((x) => x.ev === 'end').loopWorstMs, 400, 'without the pending check a fired probe is falsely folded at stop');
+});
+
 test('(1) LOAD-FLAKES-105: a sample\'s time is its FIRST clock read (the thread can be descheduled before the probe is armed)', () => {
   // bench 8 at 96 burners: armProbe read the clock first, the sample's time ~690 ms later, so the worst
   // second was stamped where no sample ran. Here every clock read inside a sample costs 700 ms.
@@ -157,7 +195,8 @@ test('(1) LOAD-FLAKES-105: a sample\'s time is its FIRST clock read (the thread 
     origin, log: (r) => rows.push(r), histogram: () => hist,
     now: () => { const v = now; if (inSample) { if (firstRead === null) firstRead = v - origin; now += 700; } return v; },
     setInterval: (f) => { fn = f; return 'I'; }, clearInterval() {},
-    setTimeout: () => 'T', clearTimeout() {}
+    // This fixture measures only the sample's first read; it intentionally has no pending probe.
+    setTimeout: (_fn, ms) => ms === STARTUP_BLIND_PROBE_MS ? null : 'T', clearTimeout() {}
   });
   rec.start();
   now += 1000; hist.max = 400e6; inSample = true; fn(); inSample = false;
@@ -267,7 +306,10 @@ test('(1) a log that throws never escapes (best-effort rows)', () => {
 test('(1) REAL loop delay: Node\'s histogram sees a blocked main thread in the right second', async () => {
   const { monitorEventLoopDelay, performance } = require('node:perf_hooks');
   const rows = [];
-  const origin = Date.now();
+  // STARTUP-TIMING-162-LOAD-FLAKE-108: the recorder starts a few ms after its origin here, on
+  // purpose, as it does on a loaded machine (and in the app). So the stop timer's delay is never
+  // the round window, and nothing below may recognise that timer by its delay.
+  const origin = Date.now() - 7;
   // LOAD-FLAKES-105: judge the block against the ACTUAL sample times, not the planned schedule. On a
   // loaded machine this test's own timers fire late, so the block runs later than 1.15 s and the
   // sample that sees it (often the stop's final one) is later than 2.7 s; and an unrelated stall can
@@ -284,10 +326,14 @@ test('(1) REAL loop delay: Node\'s histogram sees a blocked main thread in the r
     }
   };
   const rec = new StartupTiming({ origin, now, log: (x) => rows.push(x), histogram: () => monitorEventLoopDelay({ resolution: 10 }), windowMs: 2_600,
-    setInterval: (fn, ms) => setInterval(() => captureSample(fn), ms),
-    // stop() takes a last sample before it writes end. Capture its own first clock read too;
-    // end.t is a later clock read and can legitimately differ by one millisecond under load.
-    setTimeout: (fn, ms) => setTimeout(() => { if (ms === 2_600) captureSample(fn); else fn(); }, ms) });
+    setInterval: (fn, ms) => setInterval(() => captureSample(fn), ms) });
+  // stop() takes a last sample before it writes end. Capture its own first clock read too;
+  // end.t is a later clock read and can legitimately differ by one millisecond under load.
+  // The capture is on stop() itself, whichever timer calls it: the stop timer's delay is the
+  // window minus the time start() ran after the origin (2 599 ms when that is 1 ms), so a
+  // capture keyed on a 2 600 ms delay missed the last sample whenever start() ran late.
+  const stop = rec.stop.bind(rec);
+  rec.stop = () => captureSample(stop);
   rec.start();
   await new Promise((res) => setTimeout(res, 1_150));
   const blockFrom = Date.now() - origin;
@@ -406,7 +452,9 @@ test('(1) WIRING: armed in whenReady, window-ready on the main window, the memor
   assert.match(pty, /if \(this\.startupHooks\) \{\s*try \{\s*const h = this\.startupHook\(\);\s*if \(h\) \{ if \(!session\.hasOutput\) h\.firstOutput\(id\); h\.output\(id, data\.length\); \}\s*\} catch \{\s*\}\s*\}\s*session\.hasOutput = true;/,
     'first output = the PTY\'s first bytes, checked before hasOutput flips; R1 counts every chunk (a length); after the window only a null check');
   assert.match(code('src/renderer/src/components/terminalPool.ts'), /entry\.term\.open\(entry\.host\);\s*entry\.opened = true;\s*noteTerminalOpen\(entry\.ptyId\);/, 'R1: terminal-open mark');
-  assert.match(pty, /proc\.onData\(\(data\) => this\.deliverData\(opts\.id, session, data\)\);\s*if \(this\.startupHooks\) \{ try \{ this\.startupHook\(\)\?\.spawned\(opts\.id\); \} catch \{\s*\} \}/);
+  // PTY-CONHOST-ORPHAN: the data handler first takes OpenConsole's start-up DA1 out of the stream,
+  // then delivers; the spawn mark still follows the handler's wiring directly.
+  assert.match(pty, /proc\.onData\(\(data\) => \{[^}]*?const step = startupHandshake\(data\);[\s\S]*?if \(!step\.data\) return;\s*data = step\.data;\s*\}\s*this\.deliverData\(opts\.id, session, data\);\s*\}\);\s*if \(this\.startupHooks\) \{ try \{ this\.startupHook\(\)\?\.spawned\(opts\.id\); \} catch \{\s*\} \}/);
   assert.match(pty, /if \(h && !h\.recording\(\)\) this\.startupHooks = null;/, 'the hooks drop themselves when the recorder stops');
   const pool = code('src/renderer/src/components/terminalPool.ts');
   assert.match(pool, /const firstWrite = startupRedrawPending\(ptyId\);\s*term\.write\(chunk, \(\) => \{\s*if \(firstWrite\) noteFirstAgentRedraw\(ptyId\);/);

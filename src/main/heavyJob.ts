@@ -304,6 +304,11 @@ function segments(cmd: string, d: ShellDialect = 'sh'): string[] {
     // cmd's `^` escapes the next character (`^&` is a literal &, not a separator).
     if (d === 'cmd' && c === '^') { cur += c + (cmd[i + 1] ?? ''); i++; continue; }
     if (d === 'cmd' && c === ';') { cur += c; continue; }   // not a separator in cmd
+    // HEAVY-LOCK-XARGS-FIND-EXEC-LOOP-108: outside quotes sh's `\` takes the next character literally,
+    // so `\;` (find's -exec terminator) is no separator: `find t -exec a {} \; -exec node --test {} \;`
+    // cut the second -exec off its find. `\\` is one escaped backslash (Jim MUST 1: in `echo \\; npm
+    // test` the `;` separates). A `\` before a newline is left to the newline rule as before.
+    if (d === 'sh' && c === '\\' && i + 1 < cmd.length && cmd[i + 1] !== '\n') { cur += c + cmd[i + 1]; i++; continue; }
     // HEAVY-CLASSIFIER-EDGES N2: an unquoted `#` at a word start comments out the rest of the line
     // (an apostrophe in a comment used to open a "quote" that swallowed the following lines).
     if (d === 'sh' && c === '#' && (i === 0 || /\s/.test(cmd[i - 1]))) { while (i + 1 < cmd.length && cmd[i + 1] !== '\n') i++; continue; }
@@ -403,6 +408,11 @@ export const ANY_TEST_FILE = '<any>';
  *  (node by path or variable, `$(...)` beside it, a file run more than once). */
 export const SHOWN_TEST = '<shown>';
 const SHOWS_TEST = /(^|[\s"'])--test(?![-\w])/;
+/** HEAVY-RESERVATION-BIND-108: any other open call. A script it runs may start ONE test file at a
+ *  time light (Andy, 2026-11-17: `node mut.cjs <tree> <mutant>`, whose child is `node --test` of one
+ *  file, waited ~2 min for the slot each time instead of running ~3 s). */
+export const OPEN_CALL = '<call>';
+const CALL_MARK = (c: { files?: string[] }): boolean => c.files?.length === 1 && (c.files[0] === SHOWN_TEST || c.files[0] === OPEN_CALL);
 /** Programs that never start a node --test of their own (beside a call's own run, they leave it its run). */
 const QUIET_BINS = new Set(['cd', 'pushd', 'popd', 'export', 'unset', 'set', 'local', 'read', 'shift', 'exit', 'return', 'break', 'continue',
   'echo', 'printf', 'date', 'sleep', 'true', 'false', 'test', '[', '[[', 'grep', 'egrep', 'fgrep', 'rg', 'tail', 'head', 'cat', 'wc', 'sed',
@@ -514,6 +524,10 @@ export interface ClassifyCtx {
    *  ($s in ...)` of this command loops over (lower-cased name), null when its list is not literal; for
    *  the `& $s` of its block, which CALLS each value. Absent = no loop. */
   psLoop?: ReadonlyMap<string, readonly string[] | null>;
+  /** HEAVY-LOCK-FUNC-CALL-LOOP-108, set by classifyCommand: the sh functions defined so far, for a
+   *  `$(...)` / backtick body (a subshell has them all) and a `bash -c` body or script (a child bash
+   *  has only the `export -f` ones). Absent = none. */
+  funcs?: ReadonlyMap<string, ShFunc>;
 }
 
 /**
@@ -678,7 +692,8 @@ function classifyScript(path: string, depth: number, ctx: ClassifyCtx, dialect: 
     const c = classifyNodeCode({ script: path, preloads: [], inline: null, stdin: false }, ctx, true);
     return c.heavy ? c : { heavy: false };
   }
-  const c = classifyCommand(text, depth + 1, { ...ctx, dialect });
+  // HEAVY-LOCK-FUNC-CALL-LOOP-108: a script runs in a child shell: only `export -f` functions reach it.
+  const c = classifyCommand(text, depth + 1, { ...ctx, dialect, funcs: ctx.shell === 'powershell' || dialect === 'cmd' ? undefined : exportedOnly(ctx.funcs) });
   return c.heavy ? { ...c, why: `${c.why ?? c.kind} (in ${path.replace(/\\/g, '/').split('/').pop()})` } : { heavy: false };
 }
 
@@ -769,6 +784,43 @@ function jsTokens(src: string): JsTok[] {
     out.push({ t: 'p', v: c }); i++;
   }
   return out;
+}
+
+/**
+ * HEAVY-LOCK-SH-SCRIPT-NOT-DENIED-108: inline code with a loop that never ends on its own:
+ * `for(;;)`, `while(true)`, `while(1)`. This is the CPU burner of a load script (`node -e "for(;;){}" &`).
+ * The check reads tokens, so a string or a comment that names such a loop is not one.
+ * Jim 9904d3: a loop whose body can leave (`break`, `return`, `throw`, `process.exit`) or that
+ * yields the CPU (`await`, `yield`) is a poller or a retry, not a burner.
+ */
+function endlessLoop(code: string): boolean {
+  const ts = jsTokens(code);
+  const v = (k: number): string => (ts[k] && ts[k].t !== 'str' ? ts[k].v : '');
+  for (let k = 0; k < ts.length; k++) {
+    if (ts[k].t !== 'id' || v(k + 1) !== '(') continue;
+    let close = -1;
+    if (ts[k].v === 'for' && v(k + 2) === ';' && v(k + 3) === ';' && v(k + 4) === ')') close = k + 4;
+    if (ts[k].v === 'while' && (v(k + 2) === 'true' || v(k + 2) === '1') && v(k + 3) === ')') close = k + 3;
+    if (close >= 0 && !loopLeaves(ts, close + 1)) return true;
+  }
+  return false;
+}
+
+/** The loop body at ts[b] (a `{...}` block to its matching `}`, else one statement to `;`) has a way out or a yield. */
+function loopLeaves(ts: JsTok[], b: number): boolean {
+  const v = (k: number): string => (ts[k] && ts[k].t !== 'str' ? ts[k].v : '');
+  const block = v(b) === '{';
+  let depth = 0;
+  for (let k = b; k < ts.length; k++) {
+    const w = v(k);
+    if (w === '{' || w === '(' || w === '[') depth++;
+    else if (w === '}' || w === ')' || w === ']') { if (--depth <= 0 && block) return false; }
+    else if (w === ';' && depth <= 0 && !block) return false;
+    if (ts[k].t !== 'id') continue;
+    if (['break', 'return', 'await', 'throw', 'yield'].includes(w)) return true;
+    if (w === 'process' && v(k + 1) === '.' && v(k + 2) === 'exit') return true;
+  }
+  return false;
 }
 
 /** `a/lib/../util.js` -> `a/util.js` (forward slashes; a leading `..` that cannot be removed stays). */
@@ -1018,6 +1070,8 @@ function classifyNodeCode(prog0: NodeProgram, ctx: ClassifyCtx, anyName = false,
   if (prog.inline !== null) {
     const s = scanJs(prog.inline);
     if (s.marker) return hit(s.marker, '-e');
+    // HEAVY-LOCK-SH-SCRIPT-NOT-DENIED-108: code that never ends on its own is a CPU burner.
+    if (endlessLoop(prog.inline)) return { heavy: true, kind: 'bench', exclusive: true, why: 'node -e (an endless loop: a CPU burner)' };
     const sp = spawnedHeavy(s.spawns, ctx);
     return sp ? hit(`spawns ${sp}`, '-e') : { heavy: false };
   }
@@ -1164,6 +1218,83 @@ function decodePsEncoded(value: string | undefined): string | null {
   return /[\0-\x08\x0e-\x1f�]/.test(code) ? null : code;
 }
 
+/** HEAVY-LOCK-XARGS-FIND-EXEC-LOOP-108: the word overList writes in for one item of an xargs / find
+ *  -exec list (a plain word, so a `bash -c '... "$0"'` positional and a function's `$1` take it). */
+const LIST_ITEM = '__HEAVY_LIST_ITEM__';
+function listSuite(): HeavyClass {
+  return { heavy: true, kind: 'suite', why: 'node --test once per item of a list the lock cannot count (xargs / find -exec; write the file names out to run it light)' };
+}
+/** GNU xargs: short options that take a value (attached or the next word); -e -i -l take one attached only. */
+const XARGS_VALUE = 'adEILnPs';
+const XARGS_LONG_VALUE = new Set(['arg-file', 'delimiter', 'max-args', 'max-chars', 'max-procs', 'process-slot-var']);
+/** The command xargs runs, with LIST_ITEM for its items: in place of the replace string (-I R, -i,
+ *  --replace), or appended. null when it names none (xargs runs echo). */
+function xargsCommand(args: string[]): string[] | null {
+  let replace: string | null = null;
+  let i = 0;
+  for (; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') { i++; break; }
+    if (a.startsWith('--')) {
+      const m = /^--([a-z-]+)(?:=(.*))?$/s.exec(a);
+      if (m?.[1] === 'replace') replace = m[2] ?? '{}';
+      if (m && m[2] === undefined && XARGS_LONG_VALUE.has(m[1])) i++;
+      continue;
+    }
+    if (!/^-./.test(a)) break;
+    for (let j = 1; j < a.length; j++) {
+      const o = a[j];
+      if (XARGS_VALUE.includes(o)) { const v = j + 1 < a.length ? a.slice(j + 1) : (args[++i] ?? ''); if (o === 'I') replace = v; break; }
+      if (o === 'i') { replace = a.slice(j + 1) || '{}'; break; }
+      if (o === 'e' || o === 'l') break;
+    }
+  }
+  const cmd = args.slice(i);
+  if (!cmd.length) return null;
+  return replace ? cmd.map((w) => w.split(replace!).join(LIST_ITEM)) : [...cmd, LIST_ITEM];
+}
+/** Each `-exec` / `-execdir` / `-ok` / `-okdir` command of a find, `{}` written in as LIST_ITEM. It ends
+ *  at `;` (spelled `\;` or `';'`) or at `{} +`; one the line cuts short runs to the end of the words. */
+function findExecs(args: string[]): string[][] {
+  const out: string[][] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (!/^-(?:exec|execdir|ok|okdir)$/.test(args[i])) continue;
+    const clause: string[] = [];
+    for (i++; i < args.length; i++) {
+      const w = args[i];
+      if (w === ';' || w === '\\;') break;
+      if (w === '+' && clause[clause.length - 1] === '{}') break;
+      clause.push(w);
+    }
+    out.push(clause.map((w) => w.split('{}').join(LIST_ITEM)));
+  }
+  return out;
+}
+const XARGS_WORD = /(?:^|\s)(?:\S*[/\\])?xargs(?:\.exe)?(?=\s|$)/;
+const FIND_EXEC_WORD = /\s-(?:exec|execdir|ok|okdir)(?=\s|$)/;
+/** The segment's text from the command after its n-th xargs / -exec word (a `bash -c '...'` there is
+ *  a single-quoted body: singleQuotedDashCBody reads ctx.segment), or undefined when it is not found. */
+function segmentFrom(segment: string | undefined, opener: RegExp, n: number, prog: string | undefined): string | undefined {
+  if (!segment || prog === undefined) return undefined;
+  const re = new RegExp(opener.source, 'g');
+  let m: RegExpExecArray | null = null;
+  for (let k = 0; k <= n; k++) { m = re.exec(segment); if (!m) return undefined; }
+  const rest = segment.slice(m!.index + m![0].length);
+  const at = rest.search(new RegExp(`(?:^|\\s)${prog.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=\\s|$)`));
+  return at < 0 ? undefined : rest.slice(at).trimStart();
+}
+/** xargs's / find -exec's command, run once per item: a `node --test` it reaches is a suite (its
+ *  file is LIST_ITEM), and so is one the item never reaches (`xargs -I{} node --test a.test.cjs`). */
+function overList(cmd: string[], depth: number, ctx: ClassifyCtx, what: string, segment: string | undefined): HeavyClass {
+  if (!cmd.length) return { heavy: false };
+  if (depth + 1 >= MAX_DEPTH) return capped(what);
+  const c = classifyWords(cmd, depth + 1, { ...ctx, segment });
+  const lead = leading(cmd);
+  const prog = (lead[0] ?? '').replace(/\\/g, '/').split('/').pop()!.toLowerCase().replace(/\.exe$/, '');
+  if (c.kind !== 'suite' && prog === 'node' && lead.includes('--test')) return listSuite();
+  return c;
+}
+
 function classifyWords(ws0: string[], depth: number, ctx: ClassifyCtx = {}): HeavyClass {
   const raw = leading(ws0);
   const hasUnclosed = raw.some((w) => w.startsWith('__HEAVY_UNCLOSED_QUOTE__'));
@@ -1281,9 +1412,10 @@ function classifyWords(ws0: string[], depth: number, ctx: ClassifyCtx = {}): Hea
       if (ctx.dialect === 'sh' && singleQuotedDashCBody(ctx.segment, args[k])) {
         const filled = positional((ctx.expandKnown ?? ((text: string) => text))(args[from] ?? ''), args.slice(from + 1));
         if (filled === null) return { heavy: true, kind: 'bench', why: `${bin} ${args[k]} (positional arguments the lock cannot read)`, provisional: true };
-        return nested(filled, depth, { ...ctx, dialect: 'sh' }, `${bin} ${args[k]}`);
+        return nested(filled, depth, { ...ctx, dialect: 'sh', funcs: exportedOnly(ctx.funcs) }, `${bin} ${args[k]}`);
       }
-      return nested(body, depth, { ...ctx, dialect: bin === 'cmd' ? 'cmd' : 'sh' }, `${bin} ${args[k]}`);
+      // HEAVY-LOCK-FUNC-CALL-LOOP-108: a child bash sees only the `export -f` functions; cmd and PowerShell none.
+      return nested(body, depth, { ...ctx, dialect: bin === 'cmd' ? 'cmd' : 'sh', funcs: SH_BINS.has(bin) ? exportedOnly(ctx.funcs) : undefined }, `${bin} ${args[k]}`);
     }
     // HEAVY-LOCK-SHAPES-189: `powershell -File x.ps1` runs the script's text.
     if (/^(powershell|pwsh)$/.test(bin)) {
@@ -1294,7 +1426,7 @@ function classifyWords(ws0: string[], depth: number, ctx: ClassifyCtx = {}): Hea
         const code = decodePsEncoded(args[e + 1]);
         return code === null
           ? { heavy: true, kind: 'bench', why: `${bin} ${args[e]} (code the lock cannot decode)`, provisional: true }
-          : nested(code, depth, ctx, `${bin} ${args[e]}`);
+          : nested(code, depth, { ...ctx, funcs: undefined }, `${bin} ${args[e]}`);
       }
       const f = args.findIndex((a) => /^-(f|file)$/i.test(a));
       return f >= 0 && args[f + 1] ? classifyScript(args[f + 1], depth, { ...ctx, shell: 'powershell' }) : { heavy: false };
@@ -1311,6 +1443,24 @@ function classifyWords(ws0: string[], depth: number, ctx: ClassifyCtx = {}): Hea
     const body = (ctx.expandKnown ?? ((text: string) => text))(args.join(' '));
     if (ctx.dialect === 'sh' && /(?:\$|`)/.test(body)) return { heavy: true, kind: 'bench', why: 'eval (computed command the lock cannot read)', provisional: true };
     return nested(body, depth, { ...ctx, dialect: 'sh' }, 'eval');
+  }
+  // HEAVY-LOCK-XARGS-FIND-EXEC-LOOP-108: `ls test/*.test.cjs | xargs -n1 node --test` and `find test
+  // -name '*.test.cjs' -exec node --test {} \;` (or `{} +`) run their command once per item of a list
+  // the lock cannot count, exactly as a `for` loop over a glob does (loopPlan: a suite). Their command
+  // is classified with LIST_ITEM as the item, so a `node --test` it reaches (directly, through a
+  // `bash -c 'node --test "$0"'`, or an exported function that body calls) is a suite.
+  if (bin === 'xargs') {
+    const x = xargsCommand(args);
+    return x ? overList(x, depth, ctx, 'xargs', segmentFrom(ctx.segment, XARGS_WORD, 0, x[0])) : { heavy: false };
+  }
+  if (bin === 'find') {
+    let maybe: HeavyClass | null = null;
+    for (const [n, clause] of findExecs(args).entries()) {
+      const c = overList(clause, depth, ctx, 'find -exec', segmentFrom(ctx.segment, FIND_EXEC_WORD, n, clause[0]));
+      if (c.heavy && !c.provisional) return c;
+      if (c.heavy && !maybe) maybe = c;
+    }
+    return maybe ?? { heavy: false };
   }
   // HEAVY-LOCK-SHAPES-189 (god conv-cbab35, Dwight 18:18:34Z): a launcher runs its program, so the
   // program decides. `Start-Process -FilePath npm.cmd -ArgumentList 'test'` (and `saps`, PowerShell's
@@ -1464,6 +1614,8 @@ function classifyWords(ws0: string[], depth: number, ctx: ClassifyCtx = {}): Hea
         if (e === a) files.push(a); else files.push(...e.split(/\s+/).filter(Boolean));
       }
       if (!files.length) return { heavy: true, kind: 'suite', why: 'node --test (all)' };
+      // HEAVY-LOCK-XARGS-FIND-EXEC-LOOP-108: an item of xargs's / find -exec's list (overList).
+      if (files.includes(LIST_ITEM)) return listSuite();
       if (files.some((f) => /[*?]/.test(f))) return { heavy: true, kind: 'suite', why: 'node --test (a glob or a directory)' };
       if (files.length >= SUITE_MANY_FILES) return { heavy: true, kind: 'suite', why: `node --test (${files.length} files)` };
       // HEAVY-LOCK-LIVE-FILE-192 (b): a test file named through a variable is the file it names (the
@@ -1566,8 +1718,16 @@ export function classifyCommand(cmd: string, depth = 0, ctx: ClassifyCtx = {}): 
   // with a body stripHeredocs found (the two scans agree); otherwise nothing is virtual (fail closed).
   const segs = segments(text, d);
   const ops = segs.map((g) => words(g.replace(/\s&$/, ''), d).filter((w) => HEREDOC_OP.test(w)).length);
-  const plan: Array<{ seg: string; op: number; looped?: boolean }> | HeavyClass = d === 'cmd' ? segs.map((seg, si) => ({ seg, op: ops[si] })) : loopPlan(segs, ops, d);
+  // HEAVY-LOCK-FUNC-CALL-LOOP-108: a call to a sh function this command defines (or that an outer
+  // shell passed in) is followed by the body it runs, so the loop rules see what the call runs.
+  const calls = d === 'cmd' ? { segs, ops, funcs: undefined } : expandCalls(segs, ops, d, ctx.funcs);
+  if (!('segs' in calls)) return calls;
+  if (calls.funcs) ctx = { ...ctx, funcs: calls.funcs };
+  const plan: Array<{ seg: string; op: number; looped?: boolean }> | HeavyClass = d === 'cmd' ? segs.map((seg, si) => ({ seg, op: ops[si] })) : loopPlan(calls.segs, calls.ops, d);
   if (!Array.isArray(plan)) return plan;
+  // HEAVY-LOCK-SH-SCRIPT-NOT-DENIED-108: a loop that starts 4 or more background processes is load.
+  const bgLoad = d === 'sh' ? bgLoop(calls.segs, d) : null;
+  if (bgLoad) return bgLoad;
   // A null entry: a heredoc-made file that a later segment rewrote by other means (cp, mv, sed -i,
   // a `>` that is not a heredoc's), so its text at run time is unknown and it reads as unreadable
   // (S1). A file on disk edited that way is still read as it is now (HEAVY-LOCK-SHAPES-189).
@@ -1755,7 +1915,8 @@ const HEREDOC_OP = /^\d*<<-?(?!<)/;
 /** A case arm's pattern (`a)`, `a|b)` after the pipe split, `*)`, `(a)`); not a `$(...)` word. */
 const CASE_ARM = /^\(?[^()$`'"]*\)$/;
 /** A function definition's head: `f()` as one word, or `f` then `()`. */
-const FUNC_HEAD = /^[A-Za-z_][\w.:-]*\(\)$/;
+// HEAVY-LOCK-FUNC-CALL-LOOP-108: also glued to its brace, `f(){` (`f(){ npm test; }` was light).
+const FUNC_HEAD = /^[A-Za-z_][\w.:-]*\(\)\{?$/;
 /**
  * HEAVY-LOCK-SHELL-KEYWORD-196: drop what opens a segment before its program: the shell keywords.
  * HEAVY-LOCK-GLOB-LOOP-196 (Jim 9a7378, god 531e28): also a `case WORD in` head, a case arm's
@@ -1772,7 +1933,7 @@ function stripKeywords(ws: string[], d: ShellDialect): string[] {
     if (SHELL_KEYWORDS.has(ws[i]) || CASE_ARM.test(ws[i]) || FUNC_HEAD.test(ws[i])) i++;
     else if (ws[i] === 'case' && ws[i + 2] === 'in') i += 3;
     else if (ws[i] === 'function' && ws[i + 1]) i += 2;
-    else if (ws[i + 1] === '()' && /^[A-Za-z_][\w.:-]*$/.test(ws[i])) i += 2;
+    else if ((ws[i + 1] === '()' || ws[i + 1] === '(){') && /^[A-Za-z_][\w.:-]*$/.test(ws[i])) i += 2;
     else break;
   }
   let out = i ? ws.slice(i) : ws;
@@ -1848,10 +2009,229 @@ function loopPlan(segs: string[], ops: number[], d: ShellDialect, mult = 1): Arr
   return out;
 }
 
+/**
+ * HEAVY-LOCK-FUNC-CALL-LOOP-108 (Human OK, god b46379; design Jim 53c957): a call to a sh function
+ * runs its body, so `run(){ node --test "$1"; }; for f in test/*.test.cjs; do run "$f"; done` is the
+ * same serial suite as the loop written inline (it was light: the loop body held only `run "$f"`).
+ * expandCalls leaves every segment where it is (a definition's body is still classified where it is
+ * defined, called or not) and puts after each call the body that call runs, its positionals filled
+ * from the call's words, so loopPlan and bgLoop see what each round runs. A body keeps its own `&`
+ * unless the call (or one above it) is backgrounded, which already counts that process once (Jim
+ * MUST 1, 99238882: `w(){ sleep 100 & }; for i in 1 2 3 4; do w; done` is the inline bench). A body
+ * is not inlined:
+ * - for a function defined with a `( )` body (a subshell function; rare), or when the call is behind
+ *   `env`, `timeout`, `nohup`, `exec` or `command` (those run a program, never a shell function);
+ * - for its heredoc segments (their text was classified at the definition).
+ * Definitions: `f() {`, `f(){`, `function f {`, `function f() {`, a `{` on the next line too.
+ * Calls resolve against the definitions in force at the OUTERMOST call site, also for a call made
+ * inside a body (Jim MUST: `outer(){ inner; }; inner(){ node --test "$1"; }; for ...; do outer; done`
+ * runs the inner defined by then), or else against the functions an outer shell passed in (ctx.funcs).
+ * A recursive call, FUNC_DEPTH nested calls or past PLAN_CAP inlined segments: a function that can
+ * reach node --test makes the command a suite (an unbounded run the lock cannot count); one that can
+ * background a process under a call that is not backgrounded is an exclusive bench (fail closed);
+ * else it stays.
+ * A backgrounded call (`run "$f" &`) keeps its `&` and the body it runs has none: the call is one
+ * background process, as bgLoop counts it (Jim SHOULD 1: the same class as the inline `node ... &`).
+ */
+interface ShFunc { body: string[]; ops: number[]; exported: boolean }
+const FUNC_DEPTH = 8;
+const FUNC_NAME = '[A-Za-z_][\\w.:-]*';
+const FUNC_DEF = new RegExp(`^\\s*(?:function\\s+(${FUNC_NAME})(?:\\s*\\(\\))?|(${FUNC_NAME})\\s*\\(\\))\\s*([{(])?\\s*(.*)$`, 's');
+/** A body that shifts or resets its positionals: each of them may be any argument ($@ semantics; Jim SHOULD 2). */
+const SHIFTY = /(^|[\s;&|(){}])(?:shift|set\s+--)(?=\s|;|$)/;
+
+function funcDefs(segs: string[], ops: number[], d: ShellDialect): { defs: Array<{ name: string; start: number; end: number; fn: ShFunc }>; exported: Set<string> } {
+  const defs: Array<{ name: string; start: number; end: number; fn: ShFunc }> = [];
+  const exported = new Set<string>();
+  for (let si = 0; si < segs.length; si++) {
+    const ws = words(segs[si].replace(/\s&$/, ''), d);
+    // `export -f run`, `declare -fx run`, `typeset -xf run`: a child bash sees these.
+    const flags = ws.slice(1).filter((w) => w.startsWith('-')).join('');
+    if ((ws[0] === 'export' && flags.includes('f')) || ((ws[0] === 'declare' || ws[0] === 'typeset') && flags.includes('f') && flags.includes('x'))) {
+      for (const w of ws.slice(1)) if (!w.startsWith('-')) exported.add(w);
+    }
+    const m = FUNC_DEF.exec(segs[si]);
+    if (!m) continue;
+    const name = m[1] ?? m[2];
+    let brace = m[3]; let rest = m[4].trim(); let from = si + 1;
+    // `f()` then `{` on the next line.
+    if (!brace && !rest && /^\{(\s|$)/.test(segs[si + 1] ?? '')) { brace = '{'; rest = segs[si + 1].slice(1).trim(); from = si + 2; }
+    if (brace !== '{') continue;   // a `( )` body or no body: not inlined
+    const body: string[] = []; const bodyOps: number[] = [];
+    if (rest) { body.push(rest); bodyOps.push(ops[from - 1]); }
+    let depth = 1 + words(rest, d).filter((w) => w === '{' || /\(\)\{$/.test(w)).length;
+    let end = from;
+    for (; end < segs.length; end++) {
+      const w = words(segs[end].replace(/\s&$/, ''), d);
+      if (w[0] === '}' && --depth === 0) break;
+      depth += w.filter((x) => x === '{' || /\(\)\{$/.test(x)).length;
+      body.push(segs[end]); bodyOps.push(ops[end]);
+    }
+    defs.push({ name, start: si, end: end + 1, fn: { body, ops: bodyOps, exported: false } });
+    si = end;   // a def inside a body is the body's own (it is defined when the body runs)
+  }
+  for (const f of defs) f.fn.exported = exported.has(f.name);
+  return { defs, exported };
+}
+
+/** A segment that calls a shell function: its name and argument words, or null. Only VAR= prefixes
+ *  are skipped (env/timeout/nohup/exec/command run a program, not a function). */
+function callOf(seg: string, d: ShellDialect): { name: string; args: string[] } | null {
+  const ws = stripRedirects(stripKeywords(words(seg.replace(/\s&$/, ''), d), d));
+  let i = 0;
+  while (i < ws.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(ws[i])) i++;
+  return ws[i] !== undefined && new RegExp(`^${FUNC_NAME}$`).test(ws[i]) ? { name: ws[i], args: ws.slice(i + 1) } : null;
+}
+
+/** A body segment with $1-$9, ${N}, $@ and $* put in from the call's words (`shifty`: each one is all
+ *  of them). Not inside single quotes or after a backslash; $0 and $# stay. */
+function fillArgs(body: string, args: string[], shifty: boolean): string {
+  const a = args.map((w) => w.replace(/["'\\]/g, ''));   // the words as text, never a quote that re-opens
+  let out = ''; let q: string | null = null;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (q === "'") { if (c === "'") q = null; out += c; continue; }   // single-quoted: as written
+    if (c === '\\') { out += c + (body[i + 1] ?? ''); i++; continue; }
+    if (c === "'" && !q) { q = c; out += c; continue; }
+    if (c === '"') { q = q ? null : c; out += c; continue; }
+    const m = c === '$' ? /^\$(?:\{(\d+|[@*])\}|([1-9@*]))/.exec(body.slice(i)) : null;
+    if (!m) { out += c; continue; }
+    const r = m[1] ?? m[2];
+    const all = q === '"' && (r === '@' || shifty) ? a.join('" "') : a.join(' ');
+    out += r === '@' || r === '*' || shifty ? all : a[Number(r) - 1] ?? '';
+    i += m[0].length - 1;
+  }
+  return out;
+}
+
+/** The command's segments with each call's body inserted after it (see above), the functions an inner
+ *  shell sees (all of them: a `$(...)` / backtick body; exportedOnly for a child bash), or a suite. */
+function expandCalls(segs: string[], ops: number[], d: ShellDialect, inherited?: ReadonlyMap<string, ShFunc>): { segs: string[]; ops: number[]; funcs?: ReadonlyMap<string, ShFunc> } | HeavyClass {
+  const { defs, exported } = funcDefs(segs, ops, d);
+  if (!defs.length && !inherited?.size) return { segs, ops, funcs: inherited };
+  const funcs = new Map<string, ShFunc>(inherited ?? []);
+  for (const f of defs) funcs.set(f.name, { ...f.fn, exported: f.fn.exported || (inherited?.get(f.name)?.exported ?? false) });
+  for (const n of exported) { const f = funcs.get(n); if (f && !f.exported) funcs.set(n, { ...f, exported: true }); }
+  // The definition of `name` in force at segment `at`: the last one before it, else the inherited one.
+  const lookup = (name: string, at: number): ShFunc | undefined => {
+    let best: ShFunc | undefined;
+    for (const f of defs) if (f.name === name && f.start < at) best = f.fn;
+    return best ?? inherited?.get(name);
+  };
+  const reaches = (name: string, at: number, seen = new Set<string>()): boolean => {
+    const fn = lookup(name, at);
+    if (!fn || seen.has(name)) return false;
+    seen.add(name);
+    return fn.body.some((s) => { if (NODE_TEST(s)) return true; const c = callOf(s, d); return !!c && reaches(c.name, at, seen); });
+  };
+  // Jim MUST 1 (99238882): whether a call of `name` starts a background process of its own.
+  const backgrounds = (name: string, at: number, seen = new Set<string>()): boolean => {
+    const fn = lookup(name, at);
+    if (!fn || seen.has(name)) return false;
+    seen.add(name);
+    return fn.body.some((s) => { if (/\s&$/.test(s)) return true; const c = callOf(s, d); return !!c && backgrounds(c.name, at, seen); });
+  };
+  let budget = 0;
+  // The segments a call of `name` at outermost site `at` runs, or the suite class. `bg`: the call
+  // (or a call above it) is backgrounded, so that `&` already counts the process once and the body's
+  // own `&` is dropped; otherwise the body keeps its `&` and bgLoop counts it (Jim MUST 1).
+  const inline = (name: string, fn: ShFunc, args: string[], at: number, stack: string[], bg: boolean): string[] | HeavyClass => {
+    // A self-call needs no guard of its own: it hits FUNC_DEPTH (or PLAN_CAP) with the same verdict.
+    if (stack.length >= FUNC_DEPTH || budget > PLAN_CAP) {
+      if (reaches(name, at)) return { heavy: true, kind: 'suite', why: `a shell function ${name} that runs node --test ${stack.includes(name) ? 'calls itself' : 'through calls the lock cannot count'}` };
+      // Fail closed: the background processes past the cap cannot be counted.
+      if (!bg && backgrounds(name, at)) return { heavy: true, kind: 'bench', exclusive: true, why: `a shell function ${name} that backgrounds processes through calls the lock cannot count` };
+      return [];
+    }
+    const shifty = fn.body.some((s) => SHIFTY.test(s));
+    const res: string[] = [];
+    for (let k = 0; k < fn.body.length; k++) {
+      if (fn.ops[k] > 0) continue;
+      const own = /\s&$/.test(fn.body[k]);
+      const seg = fillArgs(bg ? fn.body[k].replace(/\s&$/, '') : fn.body[k], args, shifty);
+      res.push(seg); budget++;
+      const c = callOf(seg, d);
+      const inner = c && lookup(c.name, at);
+      if (!c || !inner) continue;
+      const r = inline(c.name, inner, c.args, at, [...stack, name], bg || own);
+      if (!Array.isArray(r)) return r;
+      res.push(...r);
+    }
+    return res;
+  };
+  const outSegs: string[] = []; const outOps: number[] = [];
+  let di = 0;
+  for (let si = 0; si < segs.length; si++) {
+    outSegs.push(segs[si]); outOps.push(ops[si]);
+    while (di < defs.length && defs[di].end <= si) di++;
+    if (di < defs.length && defs[di].start <= si) continue;   // inside a definition: not a call yet
+    const c = callOf(segs[si], d);
+    const fn = c && lookup(c.name, si);
+    if (!c || !fn) continue;
+    const r = inline(c.name, fn, c.args, si, [], /\s&$/.test(segs[si]));
+    if (!Array.isArray(r)) return r;
+    for (const s of r) { outSegs.push(s); outOps.push(0); }
+  }
+  return { segs: outSegs, ops: outOps, funcs };
+}
+
+/** HEAVY-LOCK-FUNC-CALL-LOOP-108: the functions a child bash (`bash -c`, `bash script.sh`) sees: only
+ *  the `export -f` ones. NOTE: bash only. dash and POSIX sh never import functions, so passing them
+ *  to `sh -c` over-denies on a host whose sh is dash (Jim SHOULD 3); Git Bash's sh is bash. */
+function exportedOnly(funcs?: ReadonlyMap<string, ShFunc>): ReadonlyMap<string, ShFunc> | undefined {
+  if (!funcs) return undefined;
+  const out = new Map([...funcs].filter(([, f]) => f.exported));
+  return out.size ? out : undefined;
+}
+
+/**
+ * HEAVY-LOCK-SH-SCRIPT-NOT-DENIED-108: a shell loop whose body backgrounds a process (`do x &`)
+ * starts one process per round, and they all run at once. That makes it a load generator.
+ * Its rounds:
+ * - a literal list: one per word, or a `{a..b}` range's size;
+ * - a glob, a computed list, a C-style for, while or until: unbounded.
+ * BG_LOOP_MIN or more backgrounded processes in all make an exclusive bench, whatever each one runs.
+ * A loop that is itself backgrounded (`done &`) starts one process, so it does not count.
+ * Jim 9904d3: a body that `wait`s at the loop's own depth runs one round at a time, so only the
+ * processes of one round count.
+ */
+const BG_LOOP_MIN = 4;
+function bgLoop(segs: string[], d: ShellDialect): HeavyClass | null {
+  const lead = (s: string): string[] => words(s.replace(/\s&$/, ''), d).map((w) => w.replace(/^\(+/, ''))
+    .filter((w) => w && !['do', 'then', 'else', 'elif', '!', '{'].includes(w));
+  const opens = (w: string | undefined): boolean => w === 'for' || w === 'while' || w === 'until';
+  for (let si = 0; si < segs.length; si++) {
+    const head = lead(segs[si]);
+    if (!opens(head[0])) continue;
+    let depth = 1; let bg = 0; let waits = false;
+    for (let end = si + 1; end < segs.length; end++) {
+      const w = lead(segs[end]);
+      if (opens(w[0])) depth++;
+      if (w[0] === 'done' && --depth === 0) break;
+      if (/\s&$/.test(segs[end])) bg++;
+      else if (w[0] === 'wait' && depth === 1) waits = true;
+    }
+    if (!bg) continue;
+    let rounds = Infinity;
+    if (head[0] === 'for' && head[2] === 'in' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(head[1] ?? '')) {
+      rounds = 0;
+      for (const w of head.slice(3)) {
+        const r = /^\{(-?\d+)\.\.(-?\d+)\}$/.exec(w);
+        rounds += r ? Math.abs(Number(r[2]) - Number(r[1])) + 1 : /[*?[{$`]/.test(w) ? Infinity : 1;
+      }
+    }
+    const n = waits ? bg : bg * rounds;
+    if (n >= BG_LOOP_MIN) return { heavy: true, kind: 'bench', exclusive: true, why: `a shell loop that backgrounds ${n === Infinity ? 'an unbounded number of' : n} processes (a load generator)` };
+  }
+  return null;
+}
+
 /** The number of segments loopPlan plans for `cmd` (sh), or -1 when it settles the command itself (exported for tests). */
 export function planSize(cmd: string): number {
   const segs = segments(stripHeredocs(cmd, []), 'sh');
-  const plan = loopPlan(segs, segs.map(() => 0), 'sh');
+  const calls = expandCalls(segs, segs.map(() => 0), 'sh');
+  if (!('segs' in calls)) return -1;
+  const plan = loopPlan(calls.segs, calls.ops, 'sh');
   return Array.isArray(plan) ? plan.length : -1;
 }
 export { PLAN_CAP };
@@ -2388,6 +2768,9 @@ export interface HeavyLockDeps {
   log?: (row: Record<string, unknown>) => void;
   /** HEAVY-LOCK-SELF-WAIT: tell a queued agent that a slot is RESERVED for it until `until` (ms). */
   notify?: (agentId: string, kind: HeavyKind, until: number) => void;
+  /** FLOOR-INBOX-HOLD-DELAYS-BENCH-GO (1.1.108): tell an agent NAMED next (`heavy next`) that never
+   *  queued that the slot is reserved for it (heavySlotNamedNotice). */
+  notifyNamed?: (agentId: string, until: number) => void;
   /** A limit switched to Off releases every queued/reserved agent without a reservation. */
   notifyUnlimited?: (agentId: string, kind: HeavyKind) => void;
   /** LOCK-WAIT-NOTICES: tell an agent its reservation lapsed unused ('expired'), so it has left the
@@ -2412,6 +2795,9 @@ export interface HeavyLockDeps {
    *  script reader and test-file lister), so a runner's argv is judged as PreToolUse judges a
    *  command. Absent = the argv alone (a filtered runner is light). */
   classifyCtx?: (cwd?: string) => ClassifyCtx;
+  /** LAG-NAMED-STALLS-RESIDUAL-108: runs a classification made through classifyCtx with the files it
+   *  reads read off the main thread first (HookServer.heavyRead). Without it the context reads itself. */
+  classifyRead?: <T>(run: () => T) => Promise<T>;
 }
 
 /**
@@ -2435,8 +2821,10 @@ export interface HeavyLeaseRequest {
   suite?: boolean;
   /** A suite runner's argv after node (argv[1] is run-tests.cjs): classified as PreToolUse would. */
   runner?: string[];
-  /** A non-test heavy program recognized by the preload itself, not a wrapper script name. */
-  preloadKind?: 'install' | 'build';
+  /** A non-test heavy program recognized by the preload itself, not a wrapper script name.
+   *  HEAVY-LOCK-SCRIPT-ELECTRON-LIGHT-108: 'electron' is a process about to start an Electron
+   *  executable (the preload's spawn guard); pid/createdMs are the process that starts it. */
+  preloadKind?: 'install' | 'build' | 'electron';
   /** HEAVY-LOCK-FALSE-NEGATIVES: the runner's working folder (its test files are listed there). */
   cwd?: string;
   /** GUPPY_TEST_RUN as the process inherited it: '<pid>:<createdMs>' of an enclosing classified run. */
@@ -2452,9 +2840,10 @@ export interface HeavyLeaseRequest {
  *  `position` (1-based), or none of these. */
 export type HeavyStanding = { holding: boolean; reserved: string | null; position: number | null };
 /** HEAVY-HANDOFF-RACE (a): the answer to `heavy next <agent>`. `queued`: the agent was already queued (it
- *  is at the head now); else it goes to the head when it next asks. `refused`: the caller holds no slot,
+ *  is at the head now); else the slot is reserved for it when it frees (`reserved`: it was free, and is
+ *  reserved for it now). `refused`: the caller holds no slot,
  *  has none reserved and is not god ('not-a-holder'), or named itself ('self'): nothing changed. */
-export type HeavyNextAnswer = { state: 'next'; to: string; queued: boolean; refused?: 'not-a-holder' | 'self' | 'unknown' };
+export type HeavyNextAnswer = { state: 'next'; to: string; queued: boolean; reserved?: true; refused?: 'not-a-holder' | 'self' | 'unknown' };
 /** LOCK-WAIT-NOTICES / HEAVY-HANDOFF-RACE (c): why an agent is told about its wait: 'expired' (its unused
  *  reservation passed on and it is no longer queued), 'requeued' (it passed on and the agent is queued
  *  again, at the back, once), 'stale' (kept for main's notice function; never sent since HEAVY-QUEUE-WAIT-DROPS). */
@@ -2493,6 +2882,10 @@ export const SINGLE_FILE_LIGHT_MAX = 1;
  *  stays light; a loop over the suite turns its later files into leases, so the slot, not only the hook
  *  layer's deny, stops a whole-suite loop. A count, not a runtime: a light run never says it ended. */
 export const HEAVY_CALL_LIGHT_MAX = 10;
+/** HEAVY-LOCK-ADMITTED-BENCH-WHILE-HELD-108 (F-B; the Human, 2026-11-28): while ANOTHER agent holds the
+ *  machine, one call runs this many test processes light; the next waits its turn in the queue. A script
+ *  of four single-file runs (node and Electron legs) ran light beside a held suite on 2026-11-25. */
+export const HEAVY_CALL_LIGHT_MAX_HELD = 1;
 /** One named test file: a script path, not a directory or a glob node expands (both are suites). */
 const ONE_TEST_FILE = (f: string): boolean => /\.[cm]?[jt]sx?$/i.test(f) && !/[*?[\]{}]/.test(f);
 
@@ -2523,6 +2916,22 @@ export function heavySlotFreeNotice(agentId: string, kind: string, until: number
   const at = `${new Date(until).toISOString().slice(11, 16)}Z`;
   const subject = `HEAVY SLOT FREE: the ${kind} you were denied can run now; the slot is reserved for you until ${at}`;
   const body = `The heavy-job slot you were queued for is now reserved for you until ${at}. Run your ${kind} now if you still need it; if you do not run it by then, it passes to the next agent in the queue. If you no longer need it, run \`heavy release\` so it passes on at once (\`heavy release --to <agent>\` gives it to that queued agent first). No reply is needed.`;
+  return { message: { to: agentId, act: 'inform', requires_reply: false, subject, body, wake: 'now' }, from: 'system', steer: `${subject}.` };
+}
+
+/**
+ * FLOOR-INBOX-HOLD-DELAYS-BENCH-GO (1.1.108): the "slot free" notice for an agent that was NAMED next
+ * (`heavy next`) and never queued: no call of its own was denied, so the text says who handed it the
+ * slot and what happens if it is not used. Same rails and wake as heavySlotFreeNotice. Pure.
+ */
+export function heavySlotNamedNotice(agentId: string, until: number): {
+  message: { to: string; act: 'inform'; requires_reply: false; subject: string; body: string; wake: 'now' };
+  from: 'system';
+  steer: string;
+} {
+  const at = `${new Date(until).toISOString().slice(11, 16)}Z`;
+  const subject = `HEAVY SLOT FREE: you were named next for the heavy slot; it is reserved for you until ${at}`;
+  const body = `You were named the next holder of the heavy-job slot (\`heavy next\`) and it is free: it is reserved for you until ${at}. Start the heavy job you were waiting to run now. If you do not start it by then, the slot passes on and you are not queued: run your job then and the lock queues you as usual. If you do not need the slot, run \`heavy release\` so it passes on at once. No reply is needed.`;
   return { message: { to: agentId, act: 'inform', requires_reply: false, subject, body, wake: 'now' }, from: 'system', steer: `${subject}.` };
 }
 
@@ -2596,7 +3005,7 @@ export class HeavyJobLock {
   /** LOCK-WAIT-NOTICES: the agent whose acquire is running (its own answer tells it; no notice). */
   private calling: string | null = null;
   /** HEAVY-HANDOFF-RACE (a): the agent the next freed slot goes to (`heavy next <agent>`), ahead of the
-   *  queue: moved to its head when queued, put there when it next asks. Cleared once it is reserved,
+   *  queue: moved to its head when queued, else handed the slot when it frees. Cleared once it is reserved,
    *  holds a slot, or is gone. */
   private nextUp: string | null = null;
   /** Jim HHR NIT 1: when the name was given; one nobody asks for expires after HEAVY_TTL_MS. */
@@ -2663,6 +3072,13 @@ export class HeavyJobLock {
     // HEAVY-LOCK-SELF-WAIT: a slot reserved for THIS agent is its own; the others count as taken.
     const reserved = this.reservations.has(agentId);
     const mine = this.holders.get(agentId);
+    // HEAVY-RESERVATION-BIND-108 (2026-11-17 14:47-15:16Z, four times): a slot reserved for a call
+    // DENIED AT THE HOOK was spent 4 ms later by a waiting test process of the same agent (a one-file
+    // run a script started); it ran 1 s, and its release passed the slot to the next agent with the
+    // denied call no longer queued. A test process (a lease) now USES such a slot and leaves the
+    // reservation standing: the hook call still finds it until it lapses.
+    const lease = callId.startsWith('lease:');
+    const keep = lease && !!this.reservations.get(agentId)?.hooked;
     if (mine) {
       // HEAVY-SLOT-EXCLUSIVE-192: an exclusive call of an agent that holds a shared slot waits, like
       // anyone's, until the other holders are done (its own slot stays held meanwhile). fits(), not
@@ -2671,7 +3087,7 @@ export class HeavyJobLock {
       // Re-entrant: an agent's heavy calls share its one slot (and refresh its TTL).
       const flipped = background && !mine.background;
       const alone = excl && !mine.exclusive;
-      if (excl && reserved) { this.reservations.delete(agentId); this.dequeue(agentId); }
+      if (reserved && !keep && (excl || !lease)) { this.reservations.delete(agentId); this.dequeue(agentId); }
       mine.calls.add(callId); mine.background = mine.background || background; mine.touched = this.now(); mine.misses = 0;
       if (alone) mine.exclusive = true;
       if (cls.provisional) mine.provisional.add(callId); else mine.definite = true;
@@ -2692,12 +3108,12 @@ export class HeavyJobLock {
       this.waiters.unshift({ agentId, kind: cls.kind as HeavyKind, since: this.now(), procs: r.procs, hooked: r.hooked, exclusive: true, lapsed: r.lapsed });
       return this.deny(agentId, cls, limit, callId);
     }
-    if (reserved) this.reservations.delete(agentId);
+    if (reserved && !keep) this.reservations.delete(agentId);
     this.dequeue(agentId);
     this.leaseOnly.delete(agentId);
     if (this.nextUp === agentId) this.nextUp = null;
     this.holders.set(agentId, { agentId, kind: cls.kind, command: command.slice(0, 200), since: this.now(), touched: this.now(), calls: new Set([callId]), background, provisional: new Set(cls.provisional ? [callId] : []), definite: !cls.provisional, misses: 0, seenRunning: false, seenAt: null, attributed: new Map(), windows: [{ callId, start: this.now(), end: null }], lastProbe: null, jobs: new Map(), exclusive: excl });
-    this.log({ kind: 'heavy-lock', action: 'acquire', agentId, heavyKind: cls.kind, command: command.slice(0, 200), background, limit, ...(reserved ? { reserved: true } : {}), ...(excl ? { exclusive: true } : {}) });
+    this.log({ kind: 'heavy-lock', action: 'acquire', agentId, heavyKind: cls.kind, command: command.slice(0, 200), background, limit, ...(reserved ? (keep ? { reservedKept: true } : { reserved: true }) : {}), ...(excl ? { exclusive: true } : {}) });
     this.changed();
     this.arm();
     return { allow: true, acquired: true };
@@ -2720,8 +3136,15 @@ export class HeavyJobLock {
   private fits(agentId: string, exclusive: boolean, limit: number): boolean {
     let others = 0;
     for (const h of this.holders.values()) { if (h.agentId === agentId) continue; if (h.exclusive) return false; others++; }
-    for (const [a, r] of this.reservations) { if (a === agentId) continue; if (r.exclusive) return false; others++; }
-    return exclusive ? others === 0 : this.holders.size + this.reservations.size < limit;
+    // HEAVY-RESERVATION-BIND-108: an agent that holds AND still has its reservation takes one slot.
+    let taken = this.holders.size;
+    for (const [a, r] of this.reservations) {
+      if (!this.holders.has(a)) taken++;
+      if (a === agentId) continue;
+      if (r.exclusive) return false;
+      if (!this.holders.has(a)) others++;
+    }
+    return exclusive ? others === 0 : taken < limit;
   }
 
   private deny(agentId: string, cls: HeavyClass, limit: number, callId: string): HeavyDecision {
@@ -2789,6 +3212,8 @@ export class HeavyJobLock {
     // at a job's end honours `heavy next`; `heavy release --to` after it came too late).
     const ni = this.nextUp ? this.waiters.findIndex((w) => w.agentId === this.nextUp) : -1;
     if (ni > 0) this.waiters.unshift(...this.waiters.splice(ni, 1));
+    // FLOOR-INBOX-HOLD-DELAYS-BENCH-GO (1.1.108): a named agent that never queued is handed the slot too.
+    if (ni < 0) this.handNamed(limit);
     // HEAVY-SLOT-EXCLUSIVE-192: FIFO; an exclusive waiter at the head waits for the empty machine,
     // and the waiters behind it wait with it.
     while (this.waiters.length && this.fits(this.waiters[0].agentId, this.waiters[0].exclusive, limit)) {
@@ -2810,6 +3235,38 @@ export class HeavyJobLock {
     this.arm();
   }
 
+  /**
+   * FLOOR-INBOX-HOLD-DELAYS-BENCH-GO (1.1.108), F3 (2026-11-25: god keeps the bench line by mail, so
+   * the agents wait for a GO and are never denied or queued; UHera's suite ended with nobody queued,
+   * and the GO for Creed that followed by mail sat held for 30 min). The agent named by `heavy next`
+   * that is NOT queued is handed the free slot all the same: reserved for HEAVY_RESERVE_MS, as for a
+   * waiter, and told (notifyNamed). Its kind of job is unknown, so it gets the whole machine, as a
+   * suite or a bench needs: only when no one else holds or has a slot, and nothing joins it. It goes
+   * ahead of the queue, as a named waiter does. It never asked, so an unused hand-off is not queued
+   * again (`lapsed`): it passes on and the agent is told ('expired'). A name that is a holder or
+   * reserved already, or gone from the floor, stands until it expires.
+   */
+  private handNamed(limit: number): void {
+    const to = this.nextUp;
+    if (!to || this.holders.has(to) || this.reservations.has(to)) return;
+    if (!this.alive(to) || !this.fits(to, true, limit)) return;
+    const until = this.now() + HEAVY_RESERVE_MS;
+    this.reservations.set(to, { kind: 'suite', until, procs: [], hooked: true, exclusive: true, lapsed: true });
+    this.nextUp = null;   // the name is spent
+    this.log({ kind: 'heavy-lock', action: 'reserve', agentId: to, heavyKind: 'suite', until: new Date(until).toISOString(), waitedMs: 0, exclusive: true, named: true });
+    this.changed();
+    // Not the caller: its own call takes the slot in this same step (as lapse() and grant() spare it).
+    if (to === this.calling) return;
+    try { this.d.notifyNamed?.(to, until); } catch { /* best effort: the reservation stands */ }
+  }
+
+  /** LAG-NAMED-STALLS-RESIDUAL-108: would `settle` classify this call again? The hook asks first, so
+   *  the files that classification reads are read off the main thread before it. */
+  settles(agentId: string, callId: string): boolean {
+    const h = this.holders.get(agentId);
+    return !!h && h.background && !h.definite && h.provisional.has(callId) && h.provisional.size === 1;
+  }
+
   /** HEAVY-LOCK-BG-LAPSE-189 (early release): PostToolUse of a call held only because its script was
    *  unreadable at PreToolUse. `reclassify` runs the classifier again now that the call has run (the
    *  script exists): light, and nothing else of the holder heavy, frees the slot at once instead of
@@ -2818,7 +3275,7 @@ export class HeavyJobLock {
    *  background holder: a foreground one is freed by callDone, after its orphan check (Jim N2). */
   settle(agentId: string, callId: string, reclassify: () => HeavyClass): void {
     const h = this.holders.get(agentId);
-    if (!h || !h.background || h.definite || !h.provisional.has(callId) || h.provisional.size !== 1) return;
+    if (!h || !this.settles(agentId, callId)) return;
     let c: HeavyClass;
     try { c = reclassify(); } catch { return; }
     if (c.heavy) return;
@@ -3008,7 +3465,7 @@ export class HeavyJobLock {
     const cur = this.holders.get(agentId);
     // Freed during the listing (its job ended, or the watcher saw it gone): nothing is held any more.
     if (!cur) return { state: 'unreserved', reserved: false, queued: false, next: null, held: { kind: was.kind, calls, pids: [], dropped: true, checked } };
-    if ([...cur.jobs.values()].some((js) => [...js.values()].some((exited) => !exited))) running = true;
+    if (this.heldJobRunning(cur)) running = true;
     const arrived = [...cur.calls].filter((c) => !calls.includes(c));
     const pids = [...cur.attributed.keys()].sort((a, b) => a - b);
     if (running || checked === 'failed' || checked === 'unseen' || arrived.length) {
@@ -3034,9 +3491,10 @@ export class HeavyJobLock {
    *  queue head, Andy, and Jim's `heavy release --to creed` right after it found nothing to release: the
    *  cut's priority was lost). The holder, an agent with a slot reserved, or god names the NEXT holder
    *  AHEAD of time (`heavy next <agent>`), and the release at the job's end honours it: a queued agent
-   *  moves to the head now; one not queued yet goes to the head when it next asks (it is not queued for
-   *  it: a deny is what tells an agent to wait). One name at a time (a later `heavy next` replaces it);
-   *  it is forgotten once that agent is reserved, holds a slot, or is gone. */
+   *  moves to the head now; one not queued is handed the slot when it frees, or at once when it is free
+   *  now (handNamed, 1.1.108: `reserved` in the answer), and goes to the head if it asks before that.
+   *  One name at a time (a later `heavy next` replaces it); it is forgotten once that agent is
+   *  reserved, holds a slot, or is gone. */
   next(agentId: string, to: string): HeavyNextAnswer {
     to = to.slice(0, 80);
     const i = this.waiters.findIndex((w) => w.agentId === to);
@@ -3051,6 +3509,10 @@ export class HeavyJobLock {
     this.nextUp = to;
     this.nextAt = this.now();
     if (i > 0) { this.waiters.unshift(...this.waiters.splice(i, 1)); this.changed(); }
+    // FLOOR-INBOX-HOLD-DELAYS-BENCH-GO (1.1.108): so does a slot free now for a name that is not queued.
+    if (!queued) this.grant();
+    const reserved = !queued && this.reservations.has(to);
+    if (reserved) return { state: 'next', to, queued, reserved };
     // A slot free now (the named agent waited behind an exclusive head) goes to it at once.
     if (queued) this.grant();
     return { state: 'next', to, queued };
@@ -3081,6 +3543,25 @@ export class HeavyJobLock {
     if (!h.windows.every((w) => this.callJobsExited(h, w.callId))) return;
     h.calls.clear();
     this.release(agentId, 'job-exit');
+  }
+
+  /** HEAVY-LOCK-NOHUP-DRIVER-UNREGISTERED-108: HeavyJobs stopped tracking the held job `job` of `callId`
+   *  before its exit was seen (its helper died or was replaced, the helper holds no such job, it never
+   *  started, or HeavyJobs was disposed). It no longer counts as running, and it is not an exit: no slot
+   *  is freed here. The holder falls back to the listing (misses, then 'process-exit') and the TTL. */
+  jobLost(agentId: string, callId: string, job: string, why = 'lost'): void {
+    const h = this.holders.get(agentId);
+    const js = h?.jobs.get(callId);
+    if (!h || !js || js.get(job) !== false) return;
+    js.delete(job);
+    if (!js.size) h.jobs.delete(callId);
+    this.log({ kind: 'heavy-lock', action: 'job-lost', agentId, heavyKind: h.kind, job, why, heldMs: this.now() - h.since });
+  }
+
+  /** HEAVY-LOCK-NOHUP-DRIVER-UNREGISTERED-108: a job Guppy holds for this holder has not exited (one
+   *  helper for scan() and releaseHeld). */
+  private heldJobRunning(h: HeavyHolder): boolean {
+    return [...h.jobs.values()].some((js) => [...js.values()].some((exited) => !exited));
   }
 
   /** Jim MUST 1: every window of `callId` had its own held job, and all of those jobs have exited. */
@@ -3182,6 +3663,10 @@ export class HeavyJobLock {
       this.reservations.delete(agentId);
       this.log({ kind: 'heavy-lock', action: 'reserve-expired', agentId, heavyKind: r.kind, ...(r.lapsed ? { again: true } : {}) });
       this.changed();
+      // HEAVY-RESERVATION-BIND-108 (Jim SHOULD): a reservation kept under the owner's own test
+      // process can lapse while that process still holds the slot. The owner HAS the slot: it is
+      // not queued again and not told anything; its call, when it comes, joins its own slot.
+      if (this.holders.has(agentId)) { passed = true; continue; }
       // HEAVY-HANDOFF-RACE (c) (2026-10-23T04:33Z: Creed's reservation lapsed while he was idle; he was
       // dropped and kept waiting for a notice that never came). The owner is QUEUED AGAIN at the back,
       // once (`lapsed`): told so, or told "HEAVY SLOT FREE" again when the slot is still free (grant()
@@ -3221,13 +3706,22 @@ export class HeavyJobLock {
     try { procs = await this.d.probe(); } catch { procs = null; }
     this.sweepLeases(procs);
     if (!held.length || !this.d.roots) return;
+    // HEAVY-LOCK-NOHUP-DRIVER-UNREGISTERED-108, Jim MUST ddba39: a held job that has not exited is a
+    // sighting whatever the listing does, so it is taken BEFORE the probe-failed return: a blind stretch
+    // must not let ttl-blind free a running tracked suite. A failed listing still counts no miss.
+    const tj = this.now();
+    for (const h of held) if (this.holders.has(h.agentId) && this.heldJobRunning(h)) { h.misses = 0; h.seenRunning = true; h.seenAt = tj; }
     const probed = await this.heavyAgents({ procs });
     if (!probed) return;   // Jim MF4: unknown, not a miss
     const { busy, seen } = probed;
     const t = this.now();
     for (const h of held) {
       if (!this.holders.has(h.agentId)) continue;
-      if (busy.has(h.agentId)) { h.misses = 0; h.seenRunning = true; h.seenAt = t; continue; }
+      // HEAVY-LOCK-NOHUP-DRIVER-UNREGISTERED-108 (2026-11-21T22:55Z: a nohup'd suite ran unheld): a job
+      // Guppy holds for the holder that has not exited is running, whatever the listing shows (the
+      // nohup broke the parent chain to the PTY root, so no listed process is attributed). The same
+      // helper as releaseHeld's, so the two cannot drift. Its exit (jobExited) or loss (jobLost) ends it.
+      if (busy.has(h.agentId) || this.heldJobRunning(h)) { h.misses = 0; h.seenRunning = true; h.seenAt = t; continue; }
       if (!seen.has(h.agentId)) continue;   // its PTY root is not in the listing: unknown, not a miss
       h.seenRunning = false;
       if (t - h.touched < HEAVY_SCAN_MS) continue;
@@ -3244,11 +3738,10 @@ export class HeavyJobLock {
     // A run with no files is node's own discovery (a suite): never VISIBLE.
     const runs = (testInvocation(command) ?? []).filter((files) => files.length);
     const shown = SHOWS_TEST.test(command);
-    if (!runs.length && !shown) return;
     const t = this.now();
     const list = (this.testCalls.get(agentId) ?? []).filter((c) => this.callOpen(c, t));
     for (const files of runs) list.push({ callId, files: files.map(normFile), start: t, end: null, used: false });
-    if (shown) list.push({ callId, files: [SHOWN_TEST], start: t, end: null, used: false });
+    list.push({ callId, files: [shown ? SHOWN_TEST : OPEN_CALL], start: t, end: null, used: false });
     const kept = list.slice(-16);
     this.testCalls.set(agentId, kept);
     // HEAVY-LOOP-LIGHT-CAP: forget the light counts of calls no longer kept.
@@ -3258,14 +3751,21 @@ export class HeavyJobLock {
 
   /** HEAVY-LOOP-LIGHT-CAP: may this call run one more test process light? */
   private lightLeft(agentId: string, callId: string): boolean {
-    return (this.callLight.get(`${agentId}\0${callId}`) ?? 0) < HEAVY_CALL_LIGHT_MAX;
+    return (this.callLight.get(`${agentId}\0${callId}`) ?? 0) < this.lightMax(agentId);
+  }
+
+  /** HEAVY-LOCK-ADMITTED-BENCH-WHILE-HELD-108: the cap reads the holders when the process asks. Only
+   *  ANOTHER agent's slot lowers it; nobody holding, or the agent alone, keeps HEAVY_CALL_LIGHT_MAX. */
+  private lightMax(agentId: string): number {
+    for (const h of this.holders.keys()) if (h !== agentId) return HEAVY_CALL_LIGHT_MAX_HELD;
+    return HEAVY_CALL_LIGHT_MAX;
   }
 
   private spendLight(agentId: string, callId: string): void {
     const k = `${agentId}\0${callId}`;
     const n = (this.callLight.get(k) ?? 0) + 1;
     this.callLight.set(k, n);
-    if (n === HEAVY_CALL_LIGHT_MAX) this.log({ kind: 'heavy-lock', action: 'call-light-spent', agentId, callId, light: n });
+    if (n === this.lightMax(agentId)) this.log({ kind: 'heavy-lock', action: 'call-light-spent', agentId, callId, light: n });
   }
 
   /** PostToolUse: the call's window closes (a test process may still report for HEAVY_CALL_SLACK_MS). */
@@ -3277,7 +3777,7 @@ export class HeavyJobLock {
   private callOpen(c: { start: number; end: number | null; files?: string[] }, t: number): boolean {
     // A loop's run (`node --test test/$f.test.cjs`) starts its processes all through the call, so it
     // matches while the call is open (bounded, if its PostToolUse never comes).
-    if (c.files?.length === 1 && (c.files[0] === ANY_TEST_FILE || c.files[0] === SHOWN_TEST)) return c.end === null && t - c.start <= HEAVY_LOOP_CALL_MS;
+    if (c.files?.length === 1 && (c.files[0] === ANY_TEST_FILE || CALL_MARK(c))) return c.end === null && t - c.start <= HEAVY_LOOP_CALL_MS;
     return t - c.start <= HEAVY_CALL_SPAWN_MS && (c.end === null || t - c.end <= HEAVY_CALL_SLACK_MS);
   }
 
@@ -3309,10 +3809,15 @@ export class HeavyJobLock {
     const pid = Number(r.pid);
     const createdMs = Math.round(Number(r.createdMs));
     if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(createdMs)) throw new Error('a lease needs pid and createdMs');
-    const run = `${pid}:${createdMs}`;
+    // HEAVY-LOCK-SCRIPT-ELECTRON-LIGHT-108: an Electron launch is a run of its own (the process that
+    // starts it may itself be a light single-file run, whose entry must stay counted).
+    const electron = r.preloadKind === 'electron';
+    const run = electron ? `${pid}:${createdMs}:electron` : `${pid}:${createdMs}`;
     this.pruneRuns();
     const parent = typeof r.parentRun === 'string' ? this.runs.get(r.parentRun) : undefined;
-    if (parent && parent.agentId === agentId && this.runAlive(r.parentRun!)) {
+    // Inside a held run (a suite, a bench) an Electron launch shares its slot; inside a LIGHT run it
+    // does not inherit: a light test file or script whose tree starts Electron needs the slot.
+    if (parent && parent.agentId === agentId && this.runAlive(r.parentRun!) && (!electron || (parent.held && this.holders.has(agentId)))) {
       const held = parent.held && this.holders.has(agentId);
       this.runs.set(run, { agentId, held });
       this.log({ kind: 'heavy-lock', action: 'lease-inherit', agentId, pid, held });
@@ -3325,7 +3830,10 @@ export class HeavyJobLock {
       const argv = ['node', ...r.runner.map(String)].map((a) => `"${a.replace(/["\\$`]/g, '\\$&')}"`).join(' ');
       // HEAVY-LOCK-FALSE-NEGATIVES: with the process's folder, so a broad filter counts as the suite.
       const ctx = this.d.classifyCtx?.(typeof r.cwd === 'string' ? r.cwd : undefined) ?? {};
-      if (!classifyCommand(argv, 0, ctx).heavy) {
+      const judge = (): HeavyClass => classifyCommand(argv, 0, ctx);
+      // LAG-NAMED-STALLS-RESIDUAL-108: the runner's file and its repo's test files are read first.
+      const judged = this.d.classifyRead ? await this.d.classifyRead(judge) : judge();
+      if (!judged.heavy) {
         this.runs.set(run, { agentId, held: this.holders.has(agentId) });
         return { state: 'light', run, why: 'a filtered suite runner' };
       }
@@ -3335,14 +3843,15 @@ export class HeavyJobLock {
     if (!suite && await this.visible(agentId, r, run, single)) {
       return { state: 'light', run, why: "the call's own node --test" };
     }
-    // HEAVY-PRELOAD-SHORT-TEST: one named test file under a shell is light even when its call does not
-    // show it (node by path or variable, a loop, `$(...)` beside it), one at a time per agent.
+    // HEAVY-PRELOAD-SHORT-TEST: one named test file is light even when its call does not show it (node
+    // by path or variable, a loop, `$(...)` beside it, a script that starts it), one at a time per agent.
     if (!suite && await this.singleFile(agentId, r, run)) {
       this.log({ kind: 'heavy-lock', action: 'lease-single', agentId, pid });
-      return { state: 'light', run, why: 'one test file under a shell' };
+      return { state: 'light', run, why: 'one test file, one at a time' };
     }
     const kind: HeavyKind = suite ? 'suite' : r.preloadKind === 'install' || r.preloadKind === 'build' ? r.preloadKind : 'bench';
     const why = suite ? 'a suite run (heavy preload)'
+      : electron ? 'an Electron launch (heavy preload)'
       : r.preloadKind ? `a ${r.preloadKind} program (heavy preload)`
         : 'a node --test its call does not show (heavy preload)';
     const cls: HeavyClass = { heavy: true, kind, why };
@@ -3356,7 +3865,7 @@ export class HeavyJobLock {
       const full = limit !== 'off' && !this.fits(agentId, heavyExclusive(cls), limit);
       if (!(queued && full && !this.reservations.has(agentId) && !this.holders.has(agentId))) {
         const shared = this.holders.has(agentId);
-        const d = this.acquire(agentId, cls, `node --test (pid ${pid})`, id, false);
+        const d = this.acquire(agentId, cls, electron ? `electron (started by pid ${pid})` : `node --test (pid ${pid})`, id, false);
         if (d.allow) {
           // 'off' (or nothing held after all): nothing to release.
           if (!this.holders.get(agentId)?.calls.has(id)) { this.runs.set(run, { agentId, held: false }); return { state: 'light', run, why: 'heavy jobs are unlimited' }; }
@@ -3430,32 +3939,24 @@ export class HeavyJobLock {
     return true;
   }
 
-  /** HEAVY-PRELOAD-SHORT-TEST: a test process of exactly one named file, while an open call of this
-   *  agent SHOWS a `--test` run, its parent is a shell (or a pass-through prefix), and no other light
-   *  single-file run of this agent is alive. A hidden wrapper (`bash x.sh`, `node gen-mut.cjs`: no
-   *  `--test` in the call), a node or python parent, a glob, a directory, several files and a
-   *  parallel fan-out stay heavy. */
+  /** HEAVY-PRELOAD-SHORT-TEST: a test process of exactly one named file, while a call of this agent
+   *  is open and no other light single-file run of this agent is alive. HEAVY-RESERVATION-BIND-108
+   *  (god, 2026-11-17): the call need not show the run and the parent need not be a shell, so a script
+   *  that starts one test file (`node mut.cjs`, `bash x.sh`) runs it light. What bounds a hidden
+   *  wrapper is the count: ONE alive per agent (SINGLE_FILE_LIGHT_MAX; a second at once is heavy) and
+   *  HEAVY_CALL_LIGHT_MAX per call. No open call, a glob, a directory and several files stay heavy. */
   private async singleFile(agentId: string, r: HeavyLeaseRequest, run: string): Promise<boolean> {
     const files = Array.isArray(r.files) ? r.files : [];
     if (files.length !== 1 || typeof files[0] !== 'string' || !ONE_TEST_FILE(files[0])) return false;
-    if (!this.d.parentImage || typeof r.ppid !== 'number') return false;
     const t = this.now();
-    // HEAVY-LOOP-LIGHT-CAP: the newest open shown call with light runs left pays for this one.
-    const pick = (): { callId: string } | undefined => (this.testCalls.get(agentId) ?? []).filter((c) => c.files[0] === SHOWN_TEST && this.callOpen(c, t) && this.lightLeft(agentId, c.callId)).pop();
-    const busy = (): boolean => {
-      let live = 0;
-      for (const [k, v] of this.runs) if (v.agentId === agentId && v.single && this.runAlive(k)) live++;
-      if (live >= SINGLE_FILE_LIGHT_MAX) { this.log({ kind: 'heavy-lock', action: 'lease-single-busy', agentId, live }); return true; }
-      return false;
-    };
-    if (!pick() || busy()) return false;
-    let image: string | null;
-    try { image = await this.d.parentImage(r.ppid); } catch { image = null; }
-    if (!CALL_PARENT.test((image ?? '').replace(/\\/g, '/').split('/').pop()!)) return false;
-    // Jim M1 (cfb8b687): leases that arrive together all passed the checks above before any of them
-    // spent or registered. Check again after the await, then spend and register with no await between.
-    const call = pick();
-    if (!call || busy()) return false;
+    // HEAVY-LOOP-LIGHT-CAP: the newest open call with light runs left pays for this one.
+    const call = (this.testCalls.get(agentId) ?? []).filter((c) => CALL_MARK(c) && this.callOpen(c, t) && this.lightLeft(agentId, c.callId)).pop();
+    if (!call) return false;
+    let live = 0;
+    for (const [k, v] of this.runs) if (v.agentId === agentId && v.single && this.runAlive(k)) live++;
+    if (live >= SINGLE_FILE_LIGHT_MAX) { this.log({ kind: 'heavy-lock', action: 'lease-single-busy', agentId, live }); return false; }
+    // Jim M1 (cfb8b687): no await between the checks and the spend, so leases that arrive together
+    // count each other.
     this.spendLight(agentId, call.callId);
     this.runs.set(run, { agentId, held: this.holders.has(agentId), single: true });
     return true;

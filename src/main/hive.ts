@@ -28,9 +28,11 @@ import { promises as fsPromises } from 'node:fs';
 import { basename, join, dirname, isAbsolute, win32, posix } from 'node:path';
 import { homedir } from 'node:os';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { AppendFile, LOG_KEEP_ROTATED, rotatedFiles } from './appendLog';
-import { MailCardIndex, NO_CARD, indexEntries, indexLinkContext, isNoCard, linkMail, replyChainGap, TRUSTED_METHODS, type LinkContext, type MailLink } from './mailCards';
-import { atomicWriteJson as atomicWriteJsonFile, atomicWriteJsonAsync } from './atomicJson';
+import { AppendFile, LOG_KEEP_ROTATED, filesInOrderAsync, rotatedFiles } from './appendLog';
+import { GOD_ADDRESSES, MailCardIndex, NO_CARD, indexEntries, indexLinkContext, isNoCard, linkMail, replyChainGap, resolveMailTo, TRUSTED_METHODS, type LinkContext, type MailLink } from './mailCards';
+import { atomicWriteJson as atomicWriteJsonFile, atomicWriteJsonAsync, atomicWriteTextAsync, readFileTracked } from './atomicJson';
+import { flushAppendsSync } from './writeBehind';
+import { removePathLinkSafe, removePathLinkSafeSync } from './linkSafeRemove';
 import { ASK_BACKSTOP_MS, ASK_CLOSE_REASON_MAX, MailLedger, answeredByMessage, cardIdValue, freshMailId, isValidMailId, owesWork, replyTracked, staleObligations, supersededByMessage, type CardEvidence, type MailLedgerDoc, type ReleaseRun, type StaleObligation } from './mailLedger';
 import { mailObligationsView, type MailObligationsAgent } from './mailReaders';
 import { UNDELIVERED_DIR, dropUndeliveredItems, mailMigrationDone, markUndeliveredSeen, readUndeliveredReport, readUndeliveredReportAsync, restoreUndeliveredFiles, runMailMigration, setAsideUndelivered, type MailMigrationResult, type UndeliveredReport } from './mailMigration';
@@ -68,9 +70,10 @@ import { selectBroadcastTargets } from '../shared/broadcast';
 import { normalizeWakeField } from '../shared/mailWakeClass';
 import { preferredAgentRole } from '../shared/agentRole';
 import { introducedErrors, mergeTaskLedger, validateLedger, type LedgerIssue } from '../shared/taskLedger';
-import { TaskLedgerGuard, type CardMeta, type TaskEditSource } from './taskLedgerGuard';
+import { TaskLedgerGuard, type CardMeta, type TaskEditSource, type TaskLedgerRead } from './taskLedgerGuard';
 import {
-  ARCHIVE_DIR, ARCHIVE_PASS_MS, appendArchived, appendRevived, archiveStamp, mergeHotCold, planArchive, readArchive
+  ARCHIVE_DIR, ARCHIVE_PASS_MS, appendArchivedAsync, appendRevivedAsync, archiveStamp, archiveWriteGen, landedCardsAsync, mergeHotCold, parseArchive, planArchive,
+  readArchive, readArchiveAsync, readArchiveTextsAsync
 } from './taskArchive';
 import { expandTilde } from './fs';
 import { CATCHUP_SLICE_MS, MAIL_BATCH, TICK_EVERY, batchOp, byCodeUnit, drainMail, filterSteps, listOp, mergeSteps, runMailSliced, sortSteps, statOp, tick, type MailSliceDeps, type MailStat, type MailSteps } from './mailSteps';
@@ -196,6 +199,9 @@ export interface HumanQA {
   from?: string;
   msgId?: string;
 }
+
+/** A card patch, or (LAG-TASKS-WRITE-SYNC-READ-108) a function of the current card computed inside the queued write. */
+export type TaskPatch = Partial<Omit<HiveTask, 'id'>> | ((current: HiveTask) => Partial<Omit<HiveTask, 'id'>>);
 
 export interface HiveTask {
   id: string;
@@ -367,6 +373,16 @@ export class TaskLedgerInvalidError extends Error {
   }
 }
 
+/** LAG-TASKS-WRITE-SYNC-READ-108: an outside writer changed tasks.json during every one of a card
+ *  write's attempts (TASK_WRITE_REMERGES re-merges). The write is refused; the outside edit stays. */
+export class TaskLedgerBusyError extends Error {
+  readonly code = 'ETASKSBUSY';
+  constructor(readonly attempts: number) {
+    super(`Task ledger write refused: an outside writer changed tasks.json during each of ${attempts} attempts; the outside edit is kept`);
+    this.name = 'TaskLedgerBusyError';
+  }
+}
+
 class HiveAuthorityCorruptError extends Error {
   constructor(readonly issue: HiveIntegrityIssue) {
     super(`Hive authority ${issue.file} is invalid JSON; refusing to overwrite it.`);
@@ -431,11 +447,27 @@ const OUTBOX_FRESH_WRITE_GRACE_MS = 1_000;
  * agent that checks "is my file still in outbox/?" sees it gone (it was delivered and moved) and
  * writes it again; one sender did so 22 times in a month. The window survives a router restart:
  * recent keys are kept in <root>/OUTBOX_DEDUP_FILE.
+ * ROUTER-ASYNC-DELIVER-107: that file is an append-only log, one JSON line per delivery. The old
+ * file was the whole window rewritten on every delivery (at 60 mails a minute, 600 entries and
+ * 80 KB per write: the cost grew with the square of the mail rate). A line is appended (awaited
+ * before the .sent rename); expired lines are dropped when it is loaded, and it is compacted to the
+ * live window only when its dead lines outnumber the live ones.
  */
 export const OUTBOX_DEDUP_WINDOW_MS = 10 * 60_000;
-export const OUTBOX_DEDUP_FILE = 'outbox-dedup.json';
+export const OUTBOX_DEDUP_FILE = 'outbox-dedup.jsonl';
+/** The pre-1.1.107 whole-window file: read once into the log, then removed by the first compaction. */
+export const OUTBOX_DEDUP_LEGACY_FILE = 'outbox-dedup.json';
+/** The log is compacted once it holds at least this many lines and more dead lines than live ones. */
+export const OUTBOX_DEDUP_COMPACT_MIN_LINES = 64;
 /** A recorded delivery further than this in the future means the clock went back: it is dropped. */
 export const OUTBOX_DEDUP_CLOCK_SLACK_MS = 60_000;
+/** The notices a stopped pass still owes, one record per file, in `<hive root>/outbox-owed/<agent id>/`:
+ *  the router's own state beside outbox-dedup.jsonl, not in a folder an agent writes to. */
+export const OUTBOX_OWED_DIR = 'outbox-owed';
+/** What a record holds: the router's own fields. The notice is built from them again; no notice text is stored. */
+type OutboxOwedFields =
+  | { kind: 'rejected'; id: string; detail: string }
+  | { kind: 'duplicate'; id: string; kept: string; priorId: string; firstAt: string };
 /** Tests only: the router's clock for the duplicate window. */
 export const outboxDedupClock = { now: (): number => Date.now() };
 /** Same sender, to, act, in_reply_to, subject, body, requires_reply and needs_human: an exact repeat
@@ -448,6 +480,22 @@ export function outboxDedupKey(from: string, msg: Pick<HiveMessage, 'to' | 'act'
  *  (~170 B each on this floor) land in one read with room to spare; it quadruples from
  *  here if a caller asks for more than fits, so a large `n` still works, just not for free. */
 const LOG_TAIL_WINDOW_BYTES = 256 * 1024;
+
+/** One window of a bounded tail read (the last `want` bytes of a `size`-byte log, as `text`):
+ *  the last `n` rows when the window holds them, or null when it must grow. Shared by the
+ *  synchronous tail and the async one, so the two cannot answer differently. */
+function tailWindowRows(text: string, want: number, size: number, n: number, parse: (l: string) => unknown): unknown[] | null {
+  // A window that starts mid-file almost certainly starts mid-LINE. Drop that
+  // fragment: keeping it would hand back a corrupt row, and JSON.parse failing on
+  // it would surface as a bogus {raw} event rather than an error anyone notices.
+  if (size - want > 0) {
+    const nl = text.indexOf('\n');
+    if (nl === -1) return want >= size ? [] : null;
+    text = text.slice(nl + 1);
+  }
+  const lines = text.split('\n').filter(Boolean);
+  return lines.length >= n || want >= size ? lines.slice(-n).map(parse) : null;
+}
 
 function sleepSync(ms: number): void {
   const sab = new SharedArrayBuffer(4);
@@ -487,9 +535,12 @@ function shortRand(): string {
  *     events that never need a directive come this way. The OUTER `2>nul` also swallows cmd's
  *     own "cannot find the file" when the pipe is gone (measured: an inner one does not), and
  *     `exit /b 0`: a closed app fails fast and silently.
+ *   - BARE-SPAWN-CWD-HIJACK-108: the batch runs in the AGY agent's workspace, and cmd looks for a
+ *     bare `findstr` in its current directory before PATH, so a findstr.bat there would run.
+ *     NoDefaultCurrentDirectoryInExePath=1, set before the lookup, makes cmd skip that directory.
  */
 export function agyOnewayCmd(pipe: string): string {
-  return ['@echo off', `((echo %1 %2 %HIVE_HOOK_TOKEN% %AGENT_ID%& findstr /v /c:@@m@@) > ${pipe}) 2>nul`, 'exit /b 0', ''].join('\r\n');
+  return ['@echo off', `set NoDefaultCurrentDirectoryInExePath=1& ((echo %1 %2 %HIVE_HOOK_TOKEN% %AGENT_ID%& findstr /v /c:@@m@@) > ${pipe}) 2>nul`, 'exit /b 0', ''].join('\r\n');
 }
 
 /** HOOK-BROKER: what the hive asks the in-process hook endpoint for at spawn. */
@@ -581,6 +632,16 @@ export interface InboxDelivery {
  * all. `watch` is only a LATENCY HINT: its callback never carries meaning (no filename,
  * no count), it only asks for one authoritative whole-tree scan.
  */
+/** ROUTER-ASYNC-DELIVER-107: one inbox write the routing steps ask for. The steps never write
+ *  themselves: a runner does, sync (send()) or awaited (routeOnce), then resumes them, so nothing
+ *  after the write (the ledger entry, the wake, the .sent rename) runs before the file is on disk. */
+interface InboxWrite { file: string; msg: HiveMessage }
+/** LAG-SYNC-FS-LOG-108: "does this folder exist?", asked of the runner for the same reason: on
+ *  routeOnce the answer comes from off the main thread (existsSync stalled it for 253 ms on a slow
+ *  disk); send() answers on its own thread. The steps resume with the answer. */
+interface InboxProbe { exists: string }
+type RouteSteps<T> = Generator<InboxWrite | InboxProbe, T, boolean | void>;
+
 export interface RouterRuntime {
   watch: (dir: string, onHint: () => void) => Pick<FSWatcher, 'close' | 'on'>;
   setImmediate: (fn: () => void) => void;
@@ -590,8 +651,18 @@ export interface RouterRuntime {
   clearInterval: (handle: unknown) => void;
 }
 
+/** ROUTER-ASYNC-DELIVER-107: a watch hint names the entry that changed. Only a *.json file can be
+ *  mail, so a hint for anything else (a writer's temp file, the .sent/ directory) schedules no scan.
+ *  A hint with no name is kept: the platform could not say what changed. The 10 s reconcile stays
+ *  the backstop for a hint that was dropped. */
+export function outboxHintMatters(filename: string | Buffer | null | undefined): boolean {
+  if (filename === null || filename === undefined) return true;
+  const name = String(filename);
+  return name === '' || name.endsWith('.json');
+}
+
 const NODE_ROUTER_RUNTIME: RouterRuntime = {
-  watch: (dir, onHint) => watchDirectorySafely(dir, () => onHint()),
+  watch: (dir, onHint) => watchDirectorySafely(dir, (_event, name) => { if (outboxHintMatters(name)) onHint(); }),
   setImmediate: (fn) => { setImmediate(fn); },
   setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref(); return timer; },
   setInterval: (fn, ms) => setInterval(fn, ms),
@@ -715,6 +786,16 @@ class ArchivedMailDir {
 }
 const EMPTY_MAIL_DIR = new ArchivedMailDir(Number.NaN, new Map());
 
+/**
+ * MAIL-EPOCHS-TEARDOWN-RACE-108: an async read asked of a manager after dispose(). The folder is
+ * about to be deleted or copied, so the read is not started. Never swallowed as "missing" or
+ * "unreadable" by the readers below: a pass that gets it stops.
+ */
+export class HiveDisposedError extends Error {
+  readonly code = 'EHIVEDISPOSED';
+  constructor(p: string) { super(`hive disposed: ${basename(p)} not read`); this.name = 'HiveDisposedError'; }
+}
+
 export class HiveManager {
   /**
    * @param getHome  Lazily resolve harnessHome so the hive follows config changes.
@@ -822,10 +903,204 @@ export class HiveManager {
    * and a copy must see the rows. Safe to call more than once; a later row simply reopens.
    */
   dispose(): void {
+    // MAIL-EPOCHS-TEARDOWN-RACE-108: no new async read from here on; drainReads() waits for the open ones.
+    this.readsRefused = true;
+    // HIVE-DISPOSE-INFLIGHT-REARM: the router's timer and outbox watchers go with the rest, so a
+    // caller that forgets stopRouter() leaves no watcher in the folder and starts no new pass.
+    this.stopRouter();
     // ZT-I1-MAIL: the coalesced ledger writes land before the log closes (quit, home change).
     try { this.mail.dispose(); } catch (e) { try { this.appendLog({ kind: 'mail-ledger-write-failed', error: String(e) }); } catch { /* noop */ } }
+    // LAG-SYNC-WRITES-107: mail-card rows still queued for a write-behind append land now.
+    try { flushAppendsSync(); } catch (e) { try { this.appendLog({ kind: 'mail-card-error', op: 'flush', error: String(e) }); } catch { /* noop */ } }
     this.closeAppendFiles();
     this.closeAuthorityWatchers();
+  }
+  /**
+   * MAIL-EPOCHS-TEARDOWN-RACE-108: this manager's own async file reads. Node's async readFile holds
+   * the file open across several turns, and under Electron 45 a recursive delete of the folder
+   * fails with ENOTEMPTY while one is open (plain Node deletes it). dispose() is synchronous and
+   * cannot wait for them, so it refuses new ones and the caller that goes on to DELETE or COPY the
+   * folder awaits drainReads() in between. reopen() is for a caller that keeps the manager after
+   * all (a home change whose copy failed).
+   */
+  private asyncReads = 0;
+  private readsRefused = false;
+  private readDrained: Array<() => void> = [];
+  private readTextAsync(p: string): Promise<string> {
+    return this.countedRead(p, () => fsPromises.readFile(p, 'utf8'));
+  }
+  /** Runs one async read of p as this manager's own: refused after dispose(), waited for by drainReads().
+   * An admitted child belongs to a pass that started before dispose(), so it keeps that pass's
+   * admission while still contributing its own open I/O to the drain. */
+  private async countedRead<T>(p: string, read: () => Promise<T>, admitted = false): Promise<T> {
+    if (this.readsRefused && !admitted) throw new HiveDisposedError(p);
+    this.asyncReads++;
+    try { return await read(); } finally {
+      if (--this.asyncReads === 0) for (const done of this.readDrained.splice(0)) done();
+    }
+  }
+  /**
+   * LAG-NAMED-STALLS-RESIDUAL-108: for each agent asked, the newest mtime (ms) of its own
+   * coordination files: outbox, outbox/.sent and memory.md; 0 when it has none. The breaker beat
+   * awaits this instead of three statSync calls per agent on the main thread. The inbox and
+   * inbox/.done are deliberately not here: they are the sender's and the harness's doing.
+   * After dispose() nothing is read (countedRead refuses) and every agent is 0.
+   *
+   * The wait is bounded: a stat still open after `waitMs` (a stalled drive, a scanner) counts as 0
+   * for this call, so the beat goes on. The open stat is kept and reused, never asked twice, and
+   * one `coordination-stat-stuck` row is logged per stuck spell.
+   */
+  private coordinationStats = new Map<string, Promise<number>>();
+  private coordinationStuck = false;
+  async coordinationFileTimes(agentIds: string[], waitMs = 10_000): Promise<Map<string, number>> {
+    const root = this.root();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), waitMs); });
+    const stuck: string[] = [];
+    const mtime = async (p: string): Promise<number> => {
+      if (!root) return 0;
+      let open = this.coordinationStats.get(p);
+      if (!open) {
+        const stat: Promise<number> = this.countedRead(p, () => fsPromises.stat(p)).then((s) => s.mtimeMs, () => 0);
+        open = stat;
+        this.coordinationStats.set(p, stat);
+        void stat.then(() => { if (this.coordinationStats.get(p) === stat) this.coordinationStats.delete(p); });
+      }
+      const at = await Promise.race([open, late]);
+      if (at === null) { stuck.push(p); return 0; }
+      return at;
+    };
+    const rows = await Promise.all(agentIds.map(async (id): Promise<[string, number]> => {
+      const dir = join(root ?? '', 'agents', id);
+      return [id, Math.max(0, ...await Promise.all([mtime(join(dir, 'outbox')), mtime(join(dir, 'outbox', '.sent')), mtime(join(dir, 'memory.md'))]))];
+    }));
+    clearTimeout(timer);
+    if (stuck.length && !this.coordinationStuck && root && !this.readsRefused) {
+      this.appendLog({ kind: 'coordination-stat-stuck', paths: stuck.length, first: stuck[0].slice(root.length + 1).split(win32.sep).join('/'), waitMs });
+    }
+    this.coordinationStuck = stuck.length > 0;
+    return new Map(rows);
+  }
+  /** Resolves once none of this manager's async reads is open. Call after dispose(), before the delete. */
+  drainReads(): Promise<void> {
+    const reads: Promise<void> = this.asyncReads === 0 ? Promise.resolve() : new Promise((done) => { this.readDrained.push(done); });
+    // HIVE-DISPOSE-INFLIGHT-REARM: a route pass in flight at dispose() runs on between its reads
+    // (directory listings, a delivery it had already read), so the delete waits for it too.
+    return reads.then(() => this.routerIdle()).then(() => (this.asyncReads === 0 ? undefined : this.drainReads()));
+  }
+  /** Async reads are allowed again (the folder was kept after a dispose()). */
+  reopen(): void { this.readsRefused = false; }
+  private stopIfDisposed(): void { if (this.readsRefused) throw new HiveDisposedError('route pass'); }
+  private readonly owedChecked = new Set<string>();
+  /** The router's own folder of owed records for the agent that owns `outbox` (never inside agents/<id>/). */
+  private owedDir(outbox: string): string {
+    return join(dirname(dirname(dirname(outbox))), OUTBOX_OWED_DIR, basename(dirname(outbox)));
+  }
+  /** The notice a sender gets for a rejected outbox file. Always from 'system', always to the owner of the outbox. */
+  private rejectedNotice(to: string, file: string, detail: string, archived: boolean, id?: string): HiveMessage {
+    return this.normalize({
+      ...(id ? { id } : {}),
+      to,
+      act: 'inform',
+      subject: `[outbox rejected — ${detail}] ${file}`,
+      body: `The hive router rejected this outbox file: ${detail}. It${archived ? ' was archived' : ' could not be archived yet'} as bad-${file}; rewrite and resend it if it is still needed.`
+    }, 'system');
+  }
+  /** The notice a sender gets for an exact repeat that was kept aside as outbox/.sent/<kept>. */
+  private duplicateNotice(to: string, file: string, priorId: string, firstAt: string, kept: string, id?: string): HiveMessage {
+    // Jim M1: never silent. Tell the sender, as a rejection does: an intended identical repeat
+    // must be resent with changed text, and "it vanished from outbox/" is answered at its source.
+    return this.normalize({
+      ...(id ? { id } : {}),
+      to,
+      act: 'inform',
+      in_reply_to: null,
+      subject: `[duplicate not delivered] ${file}`,
+      body: `The hive router did not deliver ${file}: it repeats ${priorId} (delivered ${firstAt}) exactly (same to, act, reply-to, subject and body, within ${OUTBOX_DEDUP_WINDOW_MS / 60_000} minutes). The first one WAS delivered: a file gone from outbox/ was delivered (it moves to outbox/.sent/). This repeat is kept as outbox/.sent/${kept}. To send it again on purpose, change its text.`
+    }, 'system');
+  }
+  /**
+   * Written BEFORE the move that takes a file out of outbox/: what the router needs to build the
+   * sender's notice again once the move has landed. A record that cannot be written is logged and
+   * the pass goes on (null): the notice is then owed by this manager alone, as before the records.
+   */
+  private async writeOwedNotice(outbox: string, file: string, fields: OutboxOwedFields): Promise<string | null> {
+    try {
+      const dir = this.owedDir(outbox);
+      await fsPromises.mkdir(dir, { recursive: true });
+      this.stopIfDisposed();
+      const owed = join(dir, `${file}.owed`);
+      await fsPromises.writeFile(owed, JSON.stringify({ ...fields, fp: this.outboxFingerprint(join(outbox, file)) }), 'utf8');
+      this.stopIfDisposed();
+      return owed;
+    } catch (error) {
+      if (error instanceof HiveDisposedError) throw error;
+      this.stopIfDisposed();
+      this.appendLog({ kind: 'outbox-owed-save-failed', from: basename(dirname(outbox)), file, error: String(error) });
+      return null;
+    }
+  }
+  /** Removes a record. A record that cannot be removed is logged and left: its notice, sent again under the same id, is dropped at admission. */
+  private async dropOwedNotice(owed: string | null): Promise<void> {
+    if (owed === null) return;
+    try {
+      // whatever sits at a record's name in the router's own folder goes, a folder too; a link there
+      // is removed as a link and never followed (no recursive rm: test/recursive-rm-census.test.cjs)
+      await removePathLinkSafe(owed);
+      this.stopIfDisposed();
+    } catch (error) {
+      if (error instanceof HiveDisposedError) throw error;
+      this.stopIfDisposed();
+      this.appendLog({ kind: 'outbox-owed-drop-failed', file: basename(owed), error: String(error) });
+    }
+  }
+  /**
+   * The notice a record stands for, or null when the move it was written for did not land. Every
+   * field is checked, and the notice is built here: its sender is 'system', its recipient is the
+   * owner of the outbox, and the kept file is a plain name inside outbox/.sent/.
+   */
+  private async owedNoticeOf(id: string, outbox: string, name: string, owed: string): Promise<HiveMessage | null> {
+    if (!name.endsWith('.owed')) return null;
+    const file = name.slice(0, -'.owed'.length);
+    const rec = JSON.parse(await fsPromises.readFile(owed, 'utf8')) as Record<string, unknown> | null;
+    this.stopIfDisposed();
+    if (!rec || typeof rec !== 'object' || typeof rec.fp !== 'string' || typeof rec.id !== 'string' || !isValidMailId(rec.id)) return null;
+    const kept = rec.kind === 'rejected' ? `bad-${file}` : rec.kind === 'duplicate' ? rec.kept : null;
+    if (typeof kept !== 'string' || /[\\/]/.test(kept) || kept === '.' || kept === '..') return null;
+    if (this.outboxFingerprint(join(outbox, '.sent', kept)) !== rec.fp) return null;
+    if (rec.kind === 'rejected') return typeof rec.detail === 'string' ? this.rejectedNotice(id, file, rec.detail, true, rec.id) : null;
+    return typeof rec.priorId === 'string' && typeof rec.firstAt === 'string' ? this.duplicateNotice(id, file, rec.priorId, rec.firstAt, kept, rec.id) : null;
+  }
+  /** Once per manager and outbox: the records a stopped pass left. Where the move landed (the kept file is the recorded one) the notice is sent under its recorded id. No record can end the pass. */
+  private async deliverOwedNotices(id: string, outbox: string): Promise<void> {
+    if (this.owedChecked.has(outbox)) return;
+    const dir = this.owedDir(outbox);
+    let names: string[] = [];
+    try { names = await fsPromises.readdir(dir); } catch { names = []; }
+    this.stopIfDisposed();
+    for (const n of names) {
+      const owed = join(dir, n);
+      try {
+        const notice = await this.owedNoticeOf(id, outbox, n, owed);
+        if (notice) {
+          const notified = await this.runRouteAsync(this.deliverSteps(notice, id));
+          this.emitMessage(notice, notified ? [id] : []);
+          this.appendLog({ kind: 'outbox-owed-notice', from: id, file: n, notified, noticeId: notice.id });
+        }
+      } catch (error) {
+        if (error instanceof HiveDisposedError) throw error;
+        this.stopIfDisposed();
+        this.appendLog({ kind: 'outbox-owed-failed', from: id, file: n, error: String(error) });
+      }
+      await this.dropOwedNotice(owed);
+    }
+    this.owedChecked.add(outbox);
+  }
+  /** One outbox file, one mail id: the same on every pass over it, so a pass that runs again after a stop is dropped at admission.
+   *  The time is the file's CHANGE time, not its mtime: a sender can set mtime (a backdated file would sort before older mail,
+   *  and a file recreated with the same bytes and mtime would pass for the one already delivered); it cannot set the change time. */
+  private outboxFileMailId(from: string, file: string, full: string, text: string): string | undefined {
+    try { return `${new Date(statSync(full).ctimeMs).toISOString().replace(/[:.]/g, '-')}-${createHash('sha256').update(JSON.stringify([from, file, text])).digest('hex').slice(0, 6)}`; } catch { return undefined; }
   }
   setHookBroker(broker: HookBroker | null): void {
     this.hookBroker = broker;
@@ -837,7 +1112,8 @@ export class HiveManager {
     root: () => this.root(),
     appendLog: (row) => this.appendLog(row),
     // A corrupt-ledger rebuild reads the recent log (bounded; rotated files included).
-    readLogRows: () => this.logTail(HiveManager.MAIL_REBUILD_LOG_ROWS)
+    readLogRows: () => this.logTail(HiveManager.MAIL_REBUILD_LOG_ROWS),
+    readLogRowsAsync: () => this.logTailAsync(HiveManager.MAIL_REBUILD_LOG_ROWS)
   });
   static readonly MAIL_REBUILD_LOG_ROWS = 50_000;
 
@@ -857,7 +1133,16 @@ export class HiveManager {
   /** Archive failures already reported for the current contents of each live outbox file. */
   private readonly outboxArchiveFailures = new Map<string, string | null>();
   /** HIVE-DUP-DONE-MAIL: recent deliveries by outboxDedupKey, loaded from the hive root's OUTBOX_DEDUP_FILE. */
-  private outboxDedup: { root: string; entries: Map<string, { id: string; ts: number }> } | null = null;
+  private outboxDedup: {
+    root: string;
+    entries: Map<string, { id: string; ts: number }>;
+    /** Lines in the log file now (live and dead), to decide a compaction. */
+    lines: number;
+    /** The file ends without a newline (a torn append): the next append starts a new line. */
+    torn: boolean;
+    /** The legacy whole-window file still exists: the next pass compacts, which removes it. */
+    legacy: boolean;
+  } | null = null;
   /** A corrupt authority file is copied aside once per bad contents. Repeating a
    *  read must still fail closed, but must not fill the hive with identical copies. */
   private readonly quarantinedJsonFingerprints = new Map<string, string>();
@@ -866,7 +1151,15 @@ export class HiveManager {
   private readonly authorityIssues = new Map<string, HiveIntegrityIssue>();
   /** TASKS-JSON-SPLIT: the hourly archive pass and the archive reader's cache. */
   private archiveTimer: ReturnType<typeof setInterval> | null = null;
-  private archiveCache: { root: string; stamp: string; cards: Map<string, Record<string, unknown>>; checkedAt: number } | null = null;
+  /** `stamp` is null after one of main's own archive writes was applied to the cards in memory:
+   *  the files' stamp is then unknown until the asynchronous revalidation reads it. */
+  private archiveCache: { root: string; stamp: string | null; cards: Map<string, Record<string, unknown>>; checkedAt: number } | null = null;
+  private archiveFallbackTimer: ReturnType<typeof setInterval> | null = null;
+  private archiveRevalidating = false;
+  /** LAG-SYNC-IO-107: the archive revalidation's period. Shorter than ARCHIVE_REVALIDATE_MS, so
+   *  the cache's last check is renewed (async stats) before a reader finds it expired and stats or
+   *  reads the archive itself on the main thread. */
+  static readonly ARCHIVE_FALLBACK_MS = 1_000;
   /** SCALE-TASKS-MAP (Jim B1): archived() trusts its last stamp check this long, so a burst of
    *  lookups (taskStatus per claim) costs no readdir/stat of tasks-archive/. Main's own archive
    *  writes (archivePass, revive) drop the cache at once; only an OUTSIDE append waits <= this. */
@@ -889,13 +1182,24 @@ export class HiveManager {
     // tick, board status, the ASSIGNEE_ARCHIVED auto-move) call tasks(), so drop the cached entry
     // first: they see at least what the guard saw, never the value from before the change.
     // opts.onChange runs before every onChange() listener.
-    onChange: () => {
+    // LAG-SYNC-IO-107: a change the guard got from readLedger is already IN the cache (that read
+    // installed it before the guard announced), so the listeners' tasks() is served from memory.
+    // Dropping the entry here made each of them re-read ~670 KB synchronously on main.
+    onChange: (_change, info) => {
+      if (info?.primed) return;
       const root = this.root();
       if (root) this.invalidateAuthorityCache(join(root, 'tasks.json'));
-    }
+    },
+    // LAG-SYNC-IO-107: the guard's watch and poll read tasks.json through the authority cache's
+    // async load: one read off the main thread serves the guard and refreshes the cache.
+    readLedger: (root, known) => this.loadAuthorityAsync(join(root, 'tasks.json'), true, known)
   });
-  /** At most one queued scan; hints arriving in the same turn coalesce into it. */
+  /** At most one queued scan; hints arriving before it starts (in this turn, or while an earlier
+   *  pass is still awaiting its writes) coalesce into it. */
   private routeQueued = false;
+  /** ROUTER-ASYNC-DELIVER-107: the tail of the routeOnce passes. A pass starts only when the one
+   *  before it has settled, so two passes never overlap or deliver one file twice. */
+  private routeChain: Promise<unknown> = Promise.resolve();
   /** Bumped by start/stop, so a scan queued before a stop never runs after it. */
   private routerGeneration = 0;
 
@@ -1025,6 +1329,43 @@ export class HiveManager {
     // until the restore brings it back.
     if (!transient && existsSync(join(inbox, UNDELIVERED_DIR, `${id}.json`))) return { ok: false, reason: 'set-aside', sig: sig() };
     return { ok: false, reason: transient ? 'transient' : 'missing', sig: sig() };
+  }
+
+  /**
+   * LAG-SYNC-IO-107: `mailBody` through node:fs/promises, decision for decision. The hook server
+   * reads the bodies a hook will show with this before it handles the hook, so the read of a mail
+   * file (readFileSync:<mail id>.json held Electron main for 817 ms under disk load, 1.1.106
+   * stall row) is no longer on the main thread.
+   */
+  async mailBodyAsync(agentId: string, id: string): Promise<ReturnType<HiveManager['mailBody']>> {
+    const inbox = join(this.agentDir(agentId), 'inbox');
+    const sig = async (): Promise<string> => (await Promise.all([join(inbox, `${id}.json`), join(inbox, '.done', `${id}.json`)].map(async (p) => {
+      try { const s = await this.countedRead(p, () => fsPromises.stat(p)); return `${s.size}:${s.mtimeMs}`; } catch { return '-'; }
+    }))).join('|');
+    if ((!isValidMailId(id) && !/^[^\\/:*?"<>|]+$/.test(id)) || id.includes('..')) return { ok: false, reason: 'unreadable', sig: 'invalid' };
+    let transient = false;
+    for (const [path, moved] of [[join(inbox, `${id}.json`), false], [join(inbox, '.done', `${id}.json`), true]] as const) {
+      let raw: string;
+      try {
+        if ((await this.countedRead(path, () => fsPromises.stat(path))).size > HiveManager.INBOX_MESSAGE_MAX_BYTES) return { ok: false, reason: 'unreadable', sig: await sig() };
+        raw = await this.readTextAsync(path);
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+        transient = true;
+        continue;
+      }
+      try {
+        const msg = JSON.parse(raw) as unknown;
+        if (msg && typeof msg === 'object' && !Array.isArray(msg)) return { ok: true, path, msg: msg as Partial<HiveMessage>, moved };
+      } catch { /* unparseable */ }
+      return { ok: false, reason: 'unreadable', sig: await sig() };
+    }
+    if (!transient && await this.countedRead(join(inbox, UNDELIVERED_DIR, `${id}.json`), () => fsPromises.stat(join(inbox, UNDELIVERED_DIR, `${id}.json`))).then(() => true, (e) => {
+      if (e instanceof HiveDisposedError) throw e;
+      return false;
+    })) return { ok: false, reason: 'set-aside', sig: await sig() };
+    return { ok: false, reason: transient ? 'transient' : 'missing', sig: await sig() };
   }
 
   /** The inbox/ and .done/ files of one message (size + mtime, or absent), as one string. */
@@ -1188,6 +1529,11 @@ export class HiveManager {
     return this.writeCommandDir('heavy', script);
   }
 
+  /** Managed _work lifecycle command, authenticated through the hook broker. */
+  writeScratchCommand(script: string): string | null {
+    return this.writeCommandDir('scratch', script);
+  }
+
   /** TASKS-JSON-SPLIT: `<root>/bin/tasks/`, the `tasks-all`, `tasks-revive` and `tasks-unsplit`
    *  commands (resources/tasks-cli.cjs), each bound to this hive's root. On every hive agent's PATH. */
   writeTasksCommands(script: string): string | null {
@@ -1218,7 +1564,7 @@ export class HiveManager {
       const keep = new Set(files.map(([f]) => f));
       for (const f of readdirSync(dir)) {
         if (keep.has(f)) continue;
-        try { rmSync(join(dir, f), { force: true, recursive: true }); } catch { /* in use: retried at the next spawn */ }
+        try { removePathLinkSafeSync(join(dir, f)); } catch { /* in use: retried at the next spawn */ }
       }
       for (const [f, content, mode] of files) {
         const p = join(dir, f);
@@ -2016,13 +2362,13 @@ export class HiveManager {
       this.mail.ledger(id);
       // df70e4: a NOT-acted entry of the same stem is this very message (set aside by an explicit
       // archive after 1.1.75): it takes its name back and its entry is reused; an acted one is not.
-      const moved = restoreUndeliveredFiles(root, id, (stem) => this.mail.ledger(id).entries[stem]?.state === 'acted');
+      const moved = restoreUndeliveredFiles(root, id, (stem) => this.mail.entry(id, stem)?.state === 'acted');
       if (!moved.length) return [];
       // God db52b8: the returned entries are no longer set aside.
       this.mail.setAside(id, moved.map((m) => m.id), false);
       const ids = this.mail.admitRestored(id, moved.map((m) => m.id));
       // An entry still surfacing/surfaced from before the archive goes back to delivered (re-shown).
-      const open = moved.map((m) => m.id).filter((m) => { const st = this.mail.ledger(id).entries[m]?.state; return st === 'surfacing' || st === 'surfaced'; });
+      const open = moved.map((m) => m.id).filter((m) => { const st = this.mail.entry(id, m)?.state; return st === 'surfacing' || st === 'surfaced'; });
       if (open.length) this.mail.redeliver(id, open, 'undelivered-restored');
       try { dropUndeliveredItems(root, id, moved.map((m) => m.file)); } catch { /* the report is informational */ }
       this.appendLog({ kind: 'mail-undelivered-restored', agentId: id, count: moved.length, ids: moved.map((m) => m.id).slice(0, 50) });
@@ -2936,7 +3282,7 @@ export class HiveManager {
    *  entry on its card, the card's status untouched (the board is god's); no usable card, and the
    *  sender is told (god still gets the message). An inform or done with needs_human is recorded
    *  for god's floor digest. Only a registered agent surfaces; never throws into the router. */
-  private surfaceNeedsHuman(msg: HiveMessage, reg: Registry, to: string): void {
+  private *surfaceNeedsHumanSteps(msg: HiveMessage, reg: Registry, to: string): RouteSteps<void> {
     try {
       const agent = Object.prototype.hasOwnProperty.call(reg.agents, msg.from) ? reg.agents[msg.from] : undefined;
       if (!agent) return;
@@ -2950,7 +3296,10 @@ export class HiveManager {
         this.appendLog({ kind: 'needs-human-flagged', from: msg.from, id: msg.id, card });
         return;
       }
-      const ledger = this.tasksForMutation();
+      // LAG-TASKS-WRITE-SYNC-READ-108: the decision reads the cached ledger; the entry is added by a
+      // queued write that re-checks the card it finds (a card done or the entry added meanwhile
+      // writes nothing). The routing steps never wait for it; its outcome is logged.
+      const ledger = this.tasks() as { tasks?: HiveTask[] };
       const tasks = Array.isArray(ledger?.tasks) ? ledger.tasks : [];
       const task = card ? tasks.find((x) => x?.id === card) : undefined;
       let why: string | null = null;
@@ -2958,18 +3307,23 @@ export class HiveManager {
       else if (!task) why = `${card} is not a card on the board`;
       else if (task.status === 'done') why = `${card} is done`;
       if (task && !why) {
-        const qa = Array.isArray(task.humanQA) ? task.humanQA : [];
-        if (qa.some((e) => e?.msgId === msg.id)) return; // re-delivered: already on the card
+        if ((Array.isArray(task.humanQA) ? task.humanQA : []).some((e) => e?.msgId === msg.id)) return; // re-delivered: already on the card
         const body = String(msg.body ?? '');
         const cap = HiveManager.NEEDS_HUMAN_EXCERPT;
         const excerpt = body.length > cap ? `${body.slice(0, cap)}\n\n(the rest is in the message ${msg.id})` : body;
         const entry: HumanQA = { q: `${name} asks: ${msg.subject}${excerpt ? `\n\n${excerpt}` : ''}`, askedAt: new Date().toISOString(), from: msg.from, msgId: msg.id };
-        if (this.patchTask(task.id, { humanQA: [...qa, entry] }, 'needs-human')) {
+        let added = false;
+        this.patchTask(task.id, (cur) => {
+          const qa = Array.isArray(cur.humanQA) ? cur.humanQA : [];
+          if (cur.status === 'done' || qa.some((e) => e?.msgId === msg.id)) return {};
+          added = true;
+          return { humanQA: [...qa, entry] };
+        }, 'needs-human').then((ok) => {
+          if (!ok || !added) { this.appendLog({ kind: 'needs-human-not-surfaced', from: msg.from, id: msg.id, card, reason: ok ? 'the card changed before the write (done, or already asked)' : `${card} could not be updated` }); return; }
           this.appendLog({ kind: 'needs-human-surfaced', from: msg.from, id: msg.id, card: task.id });
           try { this.needsHumanObserver?.({ agentId: msg.from, name, card: task.id, subject: msg.subject, id: msg.id }); } catch { /* a notice never blocks mail */ }
-          return;
-        }
-        why = `${card} could not be updated`;
+        }, (e) => { try { this.appendLog({ kind: 'needs-human-error', from: msg.from, id: msg.id, error: String(e) }); } catch { /* noop */ } });
+        return;
       }
       this.appendLog({ kind: 'needs-human-not-surfaced', from: msg.from, id: msg.id, card, reason: why });
       const notice = this.normalize({
@@ -2977,7 +3331,7 @@ export class HiveManager {
         subject: `[needs_human not surfaced] ${msg.subject}`.slice(0, 200),
         body: `Your ${msg.act} "${msg.subject}" (${msg.id}) was sent to ${msg.to}, but it is not in front of the Human: ${why}. A needs_human ask reaches ASK ME only on a card that is not done: resend it with its card if the Human must answer it.`
       }, 'system');
-      const notified = this.deliver(notice, msg.from);
+      const notified = yield* this.deliverSteps(notice, msg.from);
       this.emitMessage(notice, notified ? [msg.from] : []);
     } catch (e) {
       try { this.appendLog({ kind: 'needs-human-error', from: msg.from, id: msg.id, error: String(e) }); } catch { /* noop */ }
@@ -2991,15 +3345,23 @@ export class HiveManager {
     try {
       if (!Object.prototype.hasOwnProperty.call(reg.agents, msg.from)) return;
       const named = new Set(msg.supersedes ?? []);
-      const ledger = this.tasksForMutation();
+      // LAG-TASKS-WRITE-SYNC-READ-108: the cached ledger picks the cards; each dismissal is a queued
+      // function patch computed from the card as it is when the write runs.
+      const ledger = this.tasks() as { tasks?: HiveTask[] };
       const tasks = Array.isArray(ledger?.tasks) ? ledger.tasks : [];
+      const hit = (e: HumanQA | null | undefined): boolean => !!e && !e.a && !e.dismissedAt && e.from === msg.from && typeof e.msgId === 'string' && named.has(e.msgId);
       for (const task of tasks) {
-        const qa = Array.isArray(task?.humanQA) ? task.humanQA : [];
-        const hit = (e: HumanQA | null | undefined): boolean => !!e && !e.a && !e.dismissedAt && e.from === msg.from && typeof e.msgId === 'string' && named.has(e.msgId);
-        if (!qa.some(hit)) continue;
+        if (!(Array.isArray(task?.humanQA) ? task.humanQA : []).some(hit)) continue;
         const at = new Date().toISOString();
-        const next = qa.map((e) => (hit(e) ? { ...e, dismissedAt: at, dismissedReason: `superseded by ${msg.id}` } : e));
-        if (this.patchTask(task.id, { humanQA: next }, 'needs-human')) this.appendLog({ kind: 'needs-human-dismissed', from: msg.from, id: msg.id, card: task.id });
+        let dismissed = false;
+        this.patchTask(task.id, (cur) => {
+          const qa = Array.isArray(cur.humanQA) ? cur.humanQA : [];
+          if (!qa.some(hit)) return {};
+          dismissed = true;
+          return { humanQA: qa.map((e) => (hit(e) ? { ...e, dismissedAt: at, dismissedReason: `superseded by ${msg.id}` } : e)) };
+        }, 'needs-human').then((ok) => {
+          if (ok && dismissed) this.appendLog({ kind: 'needs-human-dismissed', from: msg.from, id: msg.id, card: task.id });
+        }, (e) => { try { this.appendLog({ kind: 'needs-human-error', from: msg.from, id: msg.id, error: String(e) }); } catch { /* noop */ } });
       }
     } catch (e) {
       try { this.appendLog({ kind: 'needs-human-error', from: msg.from, id: msg.id, error: String(e) }); } catch { /* noop */ }
@@ -3064,7 +3426,13 @@ export class HiveManager {
   private mailCards(): MailCardIndex | null {
     const root = this.root();
     if (!root) return null;
-    if (this.mailCardIndex?.hiveRoot !== root) this.mailCardIndex = new MailCardIndex(root);
+    if (this.mailCardIndex?.hiveRoot !== root) {
+      this.mailCardIndex = new MailCardIndex(root);
+      // LAG-SYNC-WRITES-107: a queued index append that failed is logged as the sync append's throw was.
+      this.mailCardIndex.onWriteFailed = (id, e) => {
+        try { this.appendLog({ kind: 'mail-card-error', id, op: 'index', error: String(e) }); } catch { /* noop */ }
+      };
+    }
     return this.mailCardIndex;
   }
 
@@ -3088,7 +3456,7 @@ export class HiveManager {
       // A parent older than the index: its MailLedger entry (main-written), never an inbox file,
       // so a file written straight into an inbox cannot lend its card to a reply.
       for (const agent of Object.keys(reg.agents)) {
-        const parent = this.mail.ledger(agent).entries[id];
+        const parent = this.mail.entry(agent, id);
         if (!parent) continue;
         const own = cardIdValue(parent.cardId);
         const card = own ? ctx.cardOf(own) : null;
@@ -3099,7 +3467,7 @@ export class HiveManager {
     return { ctx, cardIds };
   }
 
-  private linkCard(msg: HiveMessage, reg: Registry, godId: string): MailLink | 'bounced' | 'deferred' | null {
+  private *linkCardSteps(msg: HiveMessage, reg: Registry, godId: string): RouteSteps<MailLink | 'bounced' | 'deferred' | null> {
     let link: MailLink;
     let cardIds: string[];
     try {
@@ -3141,7 +3509,7 @@ export class HiveManager {
       subject: `[card required] ${msg.subject}`.slice(0, 200),
       body: `The hive router did not deliver your ${msg.act} to ${msg.to} ("${msg.subject}"): ${why}. Every message names the card it is about, so the card (its claims and its mail) is the history. Send it again with "card": "<CARD-ID>" (a tasks.json card id), or as a reply (in_reply_to) to a message on that card. Floor-wide mail to broadcast uses "card": "none". Nothing is lost: it is in your outbox/.sent/.`
     }, 'system');
-    const notified = this.deliver(notice, msg.from);
+    const notified = yield* this.deliverSteps(notice, msg.from);
     this.emitMessage(notice, notified ? [msg.from] : []);
     return 'bounced';
   }
@@ -3199,10 +3567,12 @@ export class HiveManager {
 
   /** Atomically deliver a message into a recipient agent's inbox.
    *  Returns false when the recipient has no inbox, so the caller can bounce and
-   *  log the drop rather than let the message vanish. */
-  private deliver(original: HiveMessage, toId: string): boolean {
+   *  log the drop rather than let the message vanish.
+   *  ROUTER-ASYNC-DELIVER-107: the write is yielded to the runner (runRouteSync or runRouteAsync);
+   *  the ledger entry and the wake run only once it has landed. A failed write throws here. */
+  private *deliverSteps(original: HiveMessage, toId: string): RouteSteps<boolean> {
     const inbox = join(this.agentDir(toId), 'inbox');
-    if (!existsSync(inbox)) return false; // unknown recipient — the caller reports it
+    if (!(yield { exists: inbox })) return false; // unknown recipient — the caller reports it
     // ZT-I1-MAIL §4.1: admission against the recipient's ledger, inbox/ and .done/. A duplicate
     // (same from, same body) was already delivered: dropped idempotently. An invalid or colliding
     // id gets a fresh one for THIS copy, the sender's value kept as sender_id.
@@ -3218,7 +3588,7 @@ export class HiveManager {
     // Nothing is ever written outside the inbox: a valid id cannot leave it, and this re-checks.
     const file = join(inbox, `${msg.id}.json`);
     if (!isValidMailId(msg.id) || dirname(file) !== inbox) throw new Error(`refusing to deliver outside ${toId}'s inbox`);
-    this.atomicWriteJson(file, msg);
+    yield { file, msg };
     try { this.mail.markDelivered(toId, msg); } catch (e) {
       try { this.appendLog({ kind: 'mail-ledger-error', agentId: toId, id: msg.id, op: 'delivered', error: String(e) }); } catch { /* noop */ }
     }
@@ -3261,14 +3631,62 @@ export class HiveManager {
     this.deliveryObserver = cb;
   }
 
-  /** Inject a message directly (used by the orchestrator / UI / tests). */
+  /** ROUTER-ASYNC-DELIVER-107: run routing steps writing each inbox file on this thread (send()).
+   *  A failed write is thrown back into the steps, so their own try/catch sees it as before. */
+  private runRouteSync<T>(steps: RouteSteps<T>): T {
+    let r = steps.next();
+    while (!r.done) {
+      const step = r.value;
+      if ('exists' in step) { r = steps.next(existsSync(step.exists)); continue; }
+      let failed = false;
+      let err: unknown;
+      try { this.atomicWriteJson(step.file, step.msg); } catch (e) { failed = true; err = e; }
+      r = failed ? steps.throw(err) : steps.next();
+    }
+    return r.value;
+  }
+
+  /** ROUTER-ASYNC-DELIVER-107: the same steps with each inbox write awaited off the main thread
+   *  (routeOnce). The steps resume only once the file is on disk. */
+  private async runRouteAsync<T>(steps: RouteSteps<T>): Promise<T> {
+    let r = steps.next();
+    while (!r.done) {
+      const step = r.value;
+      if ('exists' in step) {
+        // existsSync's answer (true for anything at the path, false on any error), off main.
+        const there = await fsPromises.stat(step.exists).then(() => true, () => false);
+        this.stopIfDisposed();
+        r = steps.next(there);
+        continue;
+      }
+      let failed = false;
+      let err: unknown;
+      try {
+        await atomicWriteJsonAsync(step.file, step.msg);
+      } catch (e) { failed = true; err = e; } finally { this.invalidateAuthorityCache(step.file); }
+      this.stopIfDisposed();
+      r = failed ? steps.throw(err) : steps.next();
+    }
+    return r.value;
+  }
+
+  /** Whether `to` is an address the router delivers: a registry agent id, 'broadcast', or one of
+   *  GOD_ADDRESSES. The `ledger` command checks a message's `to` with this at send time, so the
+   *  two send paths cannot disagree about an address. */
+  isRecipient(to: unknown): boolean {
+    if (typeof to !== 'string') return false;
+    return to === 'broadcast' || GOD_ADDRESSES.has(to) || Object.prototype.hasOwnProperty.call(this.registry().agents, to);
+  }
+
+  /** Inject a message directly (used by the orchestrator / UI / tests). Its inbox writes are
+   *  synchronous (god b2e5d2: system sends stay on-thread); routeOnce awaits the same steps. */
   send(partial: Partial<HiveMessage>, from = 'system'): HiveMessage {
     const msg = this.normalize(partial, from);
-    this.routeMessage(msg);
+    this.runRouteSync(this.routeMessageSteps(msg));
     return msg;
   }
 
-  private routeMessage(msg: HiveMessage): void {
+  private *routeMessageSteps(msg: HiveMessage): RouteSteps<void> {
     // The router alone sets superseded_by: a sender cannot pre-mark its own mail.
     delete msg.superseded_by;
     // ZT-I1-MAIL §4.1: ...and sender_id. An id that is not filename-safe (traversal, overlong,
@@ -3310,7 +3728,7 @@ export class HiveManager {
           subject: `[loop stopped] ${msg.subject}`.slice(0, 200),
           body: `The hive router did not deliver your ${msg.act} to ${msg.to} ("${msg.subject}"): it would make ${msg.hops} messages in a row (more than ${HOP_CAP}) that answer each other without asking for a reply, which is how a loop of acknowledgements looks. Nothing is lost: it is in your outbox/.sent/. Do not acknowledge an acknowledgement; if it carries something new, send it as a fresh message (no in_reply_to) or as a request.`
         }, 'system');
-        const notified = this.deliver(notice, msg.from);
+        const notified = yield* this.deliverSteps(notice, msg.from);
         this.emitMessage(notice, notified ? [msg.from] : []);
       }
       return;
@@ -3319,14 +3737,14 @@ export class HiveManager {
     const godId = reg.godId ?? 'god';
     // C90-MAILCARD: every message names its card (field, reply chain, conversation or one mention);
     // an agent's message that names none is bounced to it before anything else happens.
-    const link = this.linkCard(msg, reg, godId);
+    const link = yield* this.linkCardSteps(msg, reg, godId);
     if (link === 'bounced') return;
     // The hive has no separate human-approval queue — approvals are native to
     // each agent's Claude Code session (and approvable remotely). A message aimed
     // at "human" is handled by the god/orchestrator, the human's proxy here.
-    const resolveTo = (to: string): string => (to === 'human' || to === 'god' ? godId : to);
+    const resolveTo = (to: string): string => resolveMailTo(to, godId);
     if (msg.supersedes?.length) this.dismissSupersededAsks(msg, reg);
-    if (msg.needs_human === true) this.surfaceNeedsHuman(msg, reg, resolveTo(msg.to));
+    if (msg.needs_human === true) yield* this.surfaceNeedsHumanSteps(msg, reg, resolveTo(msg.to));
     // ZT-I1-MAIL §4.3 + §11.13(B): a reply from an agent closes the reply/outcome obligation it
     // answers in that agent's ledger (id or sender_id alias). Zero-token: tracking only, no wake.
     if (msg.in_reply_to) {
@@ -3351,8 +3769,9 @@ export class HiveManager {
       : [resolveTo(msg.to)].filter((t) => t !== msg.from);
     // ZT-I1-MAIL §11.18 #6 (god's ruling): a direct `to` must be EXACTLY a registry agent id,
     // checked here, before anything turns it into a path. 'broadcast', 'god' and 'human' keep
-    // their routing meaning; everything else is an agent id or nothing (no path semantics).
-    const direct = msg.to !== 'broadcast' && msg.to !== 'god' && msg.to !== 'human';
+    // their routing meaning, and so does 'breaker' (GOD_ADDRESSES); everything else is an agent
+    // id or nothing (no path semantics).
+    const direct = msg.to !== 'broadcast' && !GOD_ADDRESSES.has(msg.to);
     const knownAgent = (id: unknown): boolean => typeof id === 'string' && Object.prototype.hasOwnProperty.call(reg.agents, id);
     // Targets that actually took delivery. The log below reports these instead of
     // intent, so a bounced or dropped message can never read as delivered.
@@ -3362,7 +3781,7 @@ export class HiveManager {
         // Unknown id: the no-inbox bounce (#24), without resolving it to any directory.
         this.appendLog({ kind: 'drop', reason: 'no-inbox', from: msg.from, to: t, id: msg.id });
         if (t !== godId) {
-          this.deliver({
+          yield* this.deliverSteps({
             ...msg,
             to: godId,
             subject: `[undeliverable — no agent "${t}" on this floor; check the id against the roster] ${msg.subject}`
@@ -3385,12 +3804,12 @@ export class HiveManager {
         if (toSender) {
           // A `system` notice carrying the original subject and body, so the sender can resend.
           // Not a request of its own (no reply obligation) and not a reply to anything.
-          this.deliver({
+          yield* this.deliverSteps({
             ...msg, from: 'system', to: msg.from, act: 'inform', requires_reply: false, in_reply_to: null,
             supersedes: undefined, superseded_by: undefined, subject: `${notice} ${msg.subject}`
           }, msg.from);
         } else {
-          this.deliver({ ...msg, to: godId, subject: `${notice} ${msg.subject}` }, godId);
+          yield* this.deliverSteps({ ...msg, to: godId, subject: `${notice} ${msg.subject}` }, godId);
         }
         continue;
       }
@@ -3400,7 +3819,7 @@ export class HiveManager {
       // unread for hours). Bounce such mail to god instead, so the sender's intent
       // surfaces immediately and nothing is silently lost.
       if (reg.agents[t]?.isAssistant) {
-        this.deliver({
+        yield* this.deliverSteps({
           ...msg,
           to: godId,
           subject: `[bounced — "${t}" is the send-only prep assistant; route work to a real agent] ${msg.subject}`
@@ -3415,7 +3834,7 @@ export class HiveManager {
       // (the bounce target).
       if (t !== godId && !canReceiveInbox(reg.agents[t]?.provider)) {
         if (!this.emitTerminalHandoff(msg, t)) {
-          this.deliver({
+          yield* this.deliverSteps({
             ...msg,
             to: godId,
             subject: `[undeliverable — "${t}" runs ${reg.agents[t]?.provider ?? 'a hookless CLI'} and the terminal handoff failed (renderer unavailable); relay this to it] ${msg.subject}`
@@ -3431,7 +3850,7 @@ export class HiveManager {
       const proxyDesc = bridgeOf(reg.agents[t]?.provider);
       if (t !== godId && proxyDesc?.kind === 'proxy' && proxyDesc.inboxDelivery === 'terminal') {
         if (!this.emitTerminalHandoff(msg, t)) {
-          this.deliver({
+          yield* this.deliverSteps({
             ...msg,
             to: godId,
             subject: `[undeliverable — "${t}" runs ${reg.agents[t]?.provider ?? 'a proxy-tier CLI'} and the terminal handoff failed (renderer unavailable); relay this to it] ${msg.subject}`
@@ -3439,14 +3858,14 @@ export class HiveManager {
         } else delivered.push(t);
         continue;
       }
-      if (this.deliver(msg, t)) { delivered.push(t); continue; }
+      if (yield* this.deliverSteps(msg, t)) { delivered.push(t); continue; }
       // No agents/<t>/inbox — an id that isn't on the floor. This was the one
       // delivery failure with neither bounce nor log, so the sender saw a routed
       // message and the mail simply ceased to exist. Record the drop beside the
       // hop-cap one and bounce to god, mirroring the undeliverable bounces above.
       this.appendLog({ kind: 'drop', reason: 'no-inbox', from: msg.from, to: t, id: msg.id });
       if (t !== godId) {
-        this.deliver({
+        yield* this.deliverSteps({
           ...msg,
           to: godId,
           subject: `[undeliverable — no agent "${t}" on this floor; check the id against the roster] ${msg.subject}`
@@ -3643,10 +4062,13 @@ export class HiveManager {
    * the loss-recovery backstop for dropped/failed watchers. */
   static readonly ROUTER_RECONCILE_MS = 10_000;
   startRouter(intervalMs = HiveManager.ROUTER_RECONCILE_MS): void {
+    // HIVE-DISPOSE-INFLIGHT-REARM: a power resume or unlock between dispose() and the folder's
+    // delete restarts the router; on a disposed manager that arms nothing until reopen().
+    if (this.readsRefused) return;
     if (this.routerTimer || !this.enabled()) return;
     this.routerGeneration++;
     this.routerTimer = this.routerRuntime.setInterval(() => this.reconcileRouterAsync(), intervalMs);
-    try { this.refreshOutboxWatchers(); this.routeOnce(); } catch { /* the interval retries */ }
+    try { this.refreshOutboxWatchers(); void this.routeOnce().catch(() => { /* the interval retries */ }); } catch { /* the interval retries */ }
   }
 
   /** The missed-watch safety net uses async directory I/O and never overlaps. */
@@ -3657,15 +4079,17 @@ export class HiveManager {
     this.routerReconciling = true;
     try {
       const agentsDir = join(root, 'agents');
-      const ids = await fsPromises.readdir(agentsDir);
-      const agents = this.registry().agents;
-      for (const id of ids) {
-        if (agents[id]?.archived) continue;
-        const outbox = join(agentsDir, id, 'outbox');
-        try { await fsPromises.readdir(outbox); } catch { continue; }
-        this.scheduleRouteOnce(outbox);
-      }
-      await this.refreshOutboxWatchersAsync(agentsDir, agents);
+      await this.countedRead(agentsDir, async () => {
+        const ids = await fsPromises.readdir(agentsDir);
+        const agents = this.registry().agents;
+        // ROUTER-ASYNC-DELIVER-107: no existence read here: the pass reads each outbox once and
+        // skips one that is missing, so a probe read doubled every idle outbox's reads.
+        for (const id of ids) {
+          if (agents[id]?.archived) continue;
+          this.scheduleRouteOnce(join(agentsDir, id, 'outbox'));
+        }
+        await this.refreshOutboxWatchersAsync(agentsDir, agents);
+      });
     } catch { /* a later bounded pass retries */ }
     finally { this.routerReconciling = false; }
   }
@@ -3725,6 +4149,8 @@ export class HiveManager {
       const outbox = join(agentsDir, id, 'outbox');
       try { if ((await fsPromises.stat(outbox)).isDirectory()) want.add(outbox); } catch { /* gone */ }
     }
+    // A reconciliation already in flight outlives stopRouter(); it must not re-arm watchers.
+    if (this.readsRefused) return;
     for (const [dir, w] of this.outboxWatchers) {
       if (want.has(dir)) continue;
       try { w.close(); } catch { /* already closed */ }
@@ -3766,16 +4192,24 @@ export class HiveManager {
     const generation = this.routerGeneration;
     this.routerRuntime.setImmediate(() => {
       if (generation !== this.routerGeneration) return;
-      this.routeQueued = false;
-      if (!this.routerTimer) return;
-      const dirty = [...this.routeDirtyOutboxes];
-      this.routeDirtyOutboxes.clear();
-      try { this.routeOnce(dirty); } catch { /* the reconciliation retries */ }
+      // The dirty set is taken when the pass starts, not now: hints that arrive while an earlier
+      // pass is still awaiting its writes join this one queued pass instead of queueing more.
+      void this.enqueueRoutePass(() => {
+        if (generation !== this.routerGeneration) return null;
+        this.routeQueued = false;
+        if (!this.routerTimer) return null;
+        const dirty = [...this.routeDirtyOutboxes];
+        this.routeDirtyOutboxes.clear();
+        return dirty;
+      }).catch(() => { /* the reconciliation retries */ });
     });
   }
 
   /** Re-read a partial outbox file even when its writer emits no second watch hint. */
   private scheduleRouteOnceAfter(outbox: string, delayMs: number): void {
+    // HIVE-DISPOSE-INFLIGHT-REARM: a pass whose read was open at dispose() ends here when the file
+    // is half-written; it arms no retry timer on a disposed manager.
+    if (this.readsRefused) return;
     const generation = this.routerGeneration;
     this.routerRuntime.setTimeout(() => {
       if (generation !== this.routerGeneration || !this.routerTimer) return;
@@ -3797,8 +4231,10 @@ export class HiveManager {
    * The single terminal path for malformed or unroutable outbox files. It always
    * reports the failure to the sender and floor; an archive failure is remembered
    * by fingerprint so an unchanged locked file cannot spam the log or its sender.
+   * LAG-SYNC-FS-TAIL-108: the move to bad- is off the main thread and awaited here, inside the
+   * single-flight pass, before the notice that says whether it was archived.
    */
-  private rejectOutboxFile(
+  private async rejectOutboxFile(
     outbox: string,
     full: string,
     from: string,
@@ -3806,21 +4242,35 @@ export class HiveManager {
     reason: 'parse-failed' | 'route-failed',
     detail: string,
     error: unknown
-  ): boolean {
+  ): Promise<boolean> {
+    const owedNotice = this.rejectedNotice(from, file, detail, true);
+    const owed = await this.writeOwedNotice(outbox, file, { kind: 'rejected', id: owedNotice.id, detail });
     let archived = false;
     try {
-      renameSync(full, join(outbox, '.sent', `bad-${file}`));
+      await fsPromises.rename(full, join(outbox, '.sent', `bad-${file}`));
+      this.stopIfDisposed();
       archived = true;
     } catch (archiveError) {
+      if (archiveError instanceof HiveDisposedError) throw archiveError;
+      this.stopIfDisposed();
       this.appendLog({ kind: 'outbox-reject-archive-failed', from, file, reason, detail, error: String(archiveError) });
     }
-    const notice = this.normalize({
-      to: from,
-      act: 'inform',
-      subject: `[outbox rejected — ${detail}] ${file}`,
-      body: `The hive router rejected this outbox file: ${detail}. It${archived ? ' was archived' : ' could not be archived yet'} as bad-${file}; rewrite and resend it if it is still needed.`
-    }, 'system');
-    const notified = this.deliver(notice, from);
+    const done = await this.runRouteAsync(this.rejectOutboxFileSteps(full, from, file, reason, detail, error, archived, archived ? owedNotice : undefined));
+    await this.dropOwedNotice(owed);
+    return done;
+  }
+  private *rejectOutboxFileSteps(
+    full: string,
+    from: string,
+    file: string,
+    reason: 'parse-failed' | 'route-failed',
+    detail: string,
+    error: unknown,
+    archived: boolean,
+    given?: HiveMessage
+  ): RouteSteps<boolean> {
+    const notice = given ?? this.rejectedNotice(from, file, detail, archived);
+    const notified = yield* this.deliverSteps(notice, from);
     this.emitMessage(notice, notified ? [from] : []);
     this.appendLog({ kind: 'outbox-rejected', from, file, reason, detail, error: String(error), notified, archived });
     if (!archived) this.outboxRejectNotices.set(full, this.outboxFingerprint(full));
@@ -3828,19 +4278,39 @@ export class HiveManager {
   }
 
   /** HIVE-DUP-DONE-MAIL: the recent-delivery keys for `root`, pruned to the window (loaded once per root). */
-  private outboxDedupEntries(root: string): Map<string, { id: string; ts: number }> {
+  private async outboxDedupEntries(root: string): Promise<Map<string, { id: string; ts: number }>> {
     if (this.outboxDedup?.root !== root) {
       const entries = new Map<string, { id: string; ts: number }>();
+      const take = (e: unknown): void => {
+        const x = (e ?? {}) as { key?: unknown; id?: unknown; ts?: unknown };
+        if (typeof x.key === 'string' && typeof x.id === 'string' && typeof x.ts === 'number') entries.set(x.key, { id: x.id, ts: x.ts });
+      };
+      let legacy = false;
       try {
-        const raw = JSON.parse(readFileSync(join(root, OUTBOX_DEDUP_FILE), 'utf8')) as { entries?: unknown };
-        for (const e of Array.isArray(raw.entries) ? raw.entries : []) {
-          const x = e as { key?: unknown; id?: unknown; ts?: unknown };
-          if (typeof x.key === 'string' && typeof x.id === 'string' && typeof x.ts === 'number') entries.set(x.key, { id: x.id, ts: x.ts });
+        const raw = JSON.parse(await this.readTextAsync(join(root, OUTBOX_DEDUP_LEGACY_FILE))) as { entries?: unknown };
+        legacy = true;
+        for (const e of Array.isArray(raw.entries) ? raw.entries : []) take(e);
+      } catch (e) {
+        if (e instanceof HiveDisposedError) throw e;
+        // present but unreadable: still the legacy file, removed by the first compaction
+        if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') legacy = true;
+      }
+      let lines = 0;
+      let torn = false;
+      try {
+        const text = await this.readTextAsync(join(root, OUTBOX_DEDUP_FILE));
+        torn = text.length > 0 && !text.endsWith('\n');
+        for (const line of text.split('\n')) {
+          if (!line.trim()) continue;
+          lines++;
+          // a torn or corrupt line is a dead line: skipped, and gone at the next compaction
+          try { take(JSON.parse(line)); } catch { /* skip */ }
         }
-      } catch { /* none yet, or unreadable: start empty (a missed suppression only delivers, as before) */ }
-      this.outboxDedup = { root, entries };
+      } catch (e) { if (e instanceof HiveDisposedError) throw e; /* none yet, or unreadable: start empty (a missed suppression only delivers, as before) */ }
+      // another pass for this root may have loaded it while this one awaited its reads
+      if (this.outboxDedup?.root !== root) this.outboxDedup = { root, entries, lines, torn, legacy };
     }
-    const entries = this.outboxDedup.entries;
+    const entries = this.outboxDedup!.entries;
     const now = outboxDedupClock.now();
     // Jim S1: an entry stamped well in the future (the clock went back) would suppress for longer
     // than the window; drop it (a missed suppression only delivers, as before).
@@ -3848,25 +4318,64 @@ export class HiveManager {
     return entries;
   }
 
-  /** Persist the window at once (atomic), so a router restart cannot deliver a repeat. */
-  private saveOutboxDedup(root: string, entries: Map<string, { id: string; ts: number }>): void {
-    const file = join(root, OUTBOX_DEDUP_FILE);
+  /** Record one delivery: set it in the window and append its line (awaited by the caller before
+   *  the .sent rename), so a router restart cannot deliver a repeat. */
+  private async recordOutboxDedup(root: string, key: string, v: { id: string; ts: number }): Promise<void> {
+    const state = this.outboxDedup;
+    if (!state || state.root !== root) return;
+    state.entries.set(key, v);
+    const line = `${state.torn ? '\n' : ''}${JSON.stringify({ key, ...v })}\n`;
     try {
-      writeFileSync(`${file}.tmp`, JSON.stringify({ v: 1, windowMs: OUTBOX_DEDUP_WINDOW_MS, entries: [...entries].map(([key, v]) => ({ key, ...v })) }));
-      renameSync(`${file}.tmp`, file);
+      await fsPromises.appendFile(join(root, OUTBOX_DEDUP_FILE), line, 'utf8');
+      this.stopIfDisposed();
+      state.torn = false;
+      state.lines++;
     } catch (error) {
+      if (error instanceof HiveDisposedError) throw error;
+      this.stopIfDisposed();
       this.appendLog({ kind: 'outbox-dedup-save-failed', error: String(error) });
     }
   }
 
-  /** An exact repeat is kept (renamed aside in .sent, not a .json there) and never delivered.
-   *  Returns the kept name, or null when the rename is held. */
-  private archiveDuplicateOutbox(outbox: string, full: string, from: string, file: string): string | null {
-    const kept = `${file}.duplicate-${outboxDedupClock.now()}`;
+  /** Rewrite the log as the live window, only when its dead lines outnumber the live ones (or the
+   *  legacy file is still there). Runs at the end of a pass, after every .sent rename, and inside the
+   *  single-flight chain, so no append can interleave with it. */
+  private async compactOutboxDedup(root: string): Promise<void> {
+    const state = this.outboxDedup;
+    if (!state || state.root !== root) return;
+    const live = state.entries.size;
+    if (!state.legacy && !(state.lines >= OUTBOX_DEDUP_COMPACT_MIN_LINES && state.lines - live > live)) return;
+    const text = [...state.entries].map(([key, v]) => `${JSON.stringify({ key, ...v })}\n`).join('');
     try {
-      renameSync(full, join(outbox, '.sent', kept));
+      await atomicWriteTextAsync(join(root, OUTBOX_DEDUP_FILE), text);
+      this.stopIfDisposed();
+      state.lines = live;
+      state.torn = false;
+      if (state.legacy) {
+        await fsPromises.rm(join(root, OUTBOX_DEDUP_LEGACY_FILE), { force: true });
+        this.stopIfDisposed();
+        state.legacy = false;
+      }
+      this.appendLog({ kind: 'outbox-dedup-compacted', live });
+    } catch (error) {
+      if (error instanceof HiveDisposedError) throw error;
+      this.stopIfDisposed();
+      this.appendLog({ kind: 'outbox-dedup-save-failed', op: 'compact', error: String(error) });
+    }
+  }
+
+  /** An exact repeat is kept (renamed aside in .sent, not a .json there) and never delivered.
+   *  Returns the kept name, or null when the rename is held.
+   *  LAG-SYNC-FS-TAIL-108: off the main thread, awaited by the pass (as archiveDeliveredOutbox). */
+  private async archiveDuplicateOutbox(outbox: string, full: string, from: string, file: string, keptName?: string): Promise<string | null> {
+    const kept = keptName ?? `${file}.duplicate-${outboxDedupClock.now()}`;
+    try {
+      await fsPromises.rename(full, join(outbox, '.sent', kept));
+      this.stopIfDisposed();
       return kept;
     } catch (error) {
+      if (error instanceof HiveDisposedError) throw error;
+      this.stopIfDisposed();
       // Held: the next scan retries only the archive (same as a delivered file whose archive failed).
       this.outboxDeliveredArchives.set(full, this.outboxFingerprint(full));
       this.noteOutboxArchiveFailure(full, from, file, error);
@@ -3888,43 +4397,86 @@ export class HiveManager {
   }
 
   /** Archive after delivery; a transient archive lock is never a route failure. */
-  private archiveDeliveredOutbox(outbox: string, full: string, from: string, file: string): boolean {
+  private async archiveDeliveredOutbox(outbox: string, full: string, from: string, file: string): Promise<boolean> {
     try {
-      renameSync(full, join(outbox, '.sent', file));
+      // LAG-SYNC-FS-TAIL-108: off the main thread (one rename held it for 540 ms). The pass awaits it, and
+      // passes are single-flight, so no later pass sees the file before it is in .sent or held below.
+      await fsPromises.rename(full, join(outbox, '.sent', file));
+      this.stopIfDisposed();
       this.outboxDeliveredArchives.delete(full);
       this.noteOutboxArchiveCleared(full, from, file);
       return true;
     } catch (error) {
+      if (error instanceof HiveDisposedError) throw error;
+      this.stopIfDisposed();
       this.outboxDeliveredArchives.set(full, this.outboxFingerprint(full));
       this.noteOutboxArchiveFailure(full, from, file, error);
       return false;
     }
   }
 
-  /** Drain all outboxes for reconciliation, or only watcher-dirtied outboxes. */
-  routeOnce(dirtyOutboxes?: Iterable<string>): number {
+  /** Drain all outboxes for reconciliation, or only watcher-dirtied outboxes. Resolves to the
+   *  number routed. ROUTER-ASYNC-DELIVER-107: passes are single-flight (routeChain): this one
+   *  starts once every earlier pass has settled. Every inbox write is awaited before its ledger
+   *  entry, its wake and the outbox file's rename to .sent. */
+  routeOnce(dirtyOutboxes?: Iterable<string>): Promise<number> {
+    const dirty = dirtyOutboxes === undefined ? undefined : [...dirtyOutboxes];
+    // HIVE-DISPOSE-INFLIGHT-REARM: asked when the pass STARTS, so a pass asked for after dispose()
+    // and one queued before it behind an earlier pass both do nothing until reopen().
+    return this.enqueueRoutePass(() => (this.readsRefused ? null : dirty));
+  }
+
+  /** Chain one pass behind the earlier ones. `take` runs when the pass starts and names its
+   *  outboxes (undefined: all of them; null: skip the pass). */
+  private enqueueRoutePass(take: () => string[] | undefined | null): Promise<number> {
+    const pass = this.routeChain.then(() => {
+      const dirty = take();
+      return dirty === null ? 0 : this.routePass(dirty);
+    });
+    this.routeChain = pass.catch(() => undefined);
+    return pass;
+  }
+
+  /** Settles once every pass queued so far has finished (shutdown and tests). */
+  routerIdle(): Promise<void> {
+    return this.routeChain.then(() => undefined);
+  }
+
+  private async routePass(dirtyOutboxes?: string[]): Promise<number> {
     const root = this.root();
     if (!root) return 0;
     const agentsDir = join(root, 'agents');
+    // LAG-NAMED-STALLS-RESIDUAL-108: every active agent's ledger is loaded off the main thread
+    // before this pass delivers into any of them (a corrupt one is rebuilt from files read there).
+    try {
+      const agents = this.registry().agents;
+      await this.mail.warm(Object.keys(agents).filter((a) => !agents[a]?.archived));
+    } catch { /* the delivery loads what is not loaded */ }
     const fullScan = dirtyOutboxes === undefined;
-    if (fullScan && !existsSync(agentsDir)) return 0;
+    let agentIds: string[] = [];
+    if (fullScan) {
+      try { agentIds = await fsPromises.readdir(agentsDir); } catch { return 0; }
+    }
     let routed = 0;
     let rejected = 0;
     let archived = 0;
     const liveOutboxFiles = new Set<string>();
     const outboxes: Array<[string, string]> = fullScan
-      ? readdirSync(agentsDir).map((id) => [id, join(agentsDir, id, 'outbox')])
+      ? agentIds.map((id) => [id, join(agentsDir, id, 'outbox')])
       : [...(dirtyOutboxes ?? [])].map((outbox) => [basename(dirname(outbox)), outbox]);
     for (const [id, outbox] of outboxes) {
-      if (!existsSync(outbox)) continue;
-      for (const f of readdirSync(outbox)) {
+      let names: string[];
+      await this.deliverOwedNotices(id, outbox);
+      try { names = await fsPromises.readdir(outbox); } catch { continue; }
+      this.stopIfDisposed();
+      for (const f of names) {
         if (!f.endsWith('.json')) continue;
         const full = join(outbox, f);
         liveOutboxFiles.add(full);
         const deliveredFingerprint = this.outboxDeliveredArchives.get(full);
         if (deliveredFingerprint !== undefined) {
           if (deliveredFingerprint === this.outboxFingerprint(full)) {
-            archived += Number(this.archiveDeliveredOutbox(outbox, full, id, f));
+            archived += Number(await this.archiveDeliveredOutbox(outbox, full, id, f));
             continue;
           }
           // The sender replaced the stranded file, so route the new payload normally.
@@ -3938,9 +4490,14 @@ export class HiveManager {
           this.outboxRejectNotices.delete(full);
         }
         let partial: Partial<HiveMessage>;
+        let outboxText = '';
         try {
-          partial = JSON.parse(readFileSync(full, 'utf8')) as Partial<HiveMessage>;
+          outboxText = await this.readTextAsync(full);
+          this.stopIfDisposed();
+          partial = JSON.parse(outboxText) as Partial<HiveMessage>;
         } catch (error) {
+          if (error instanceof HiveDisposedError) throw error;
+          this.stopIfDisposed();
           // A non-atomic writer may still be streaming this file. Leave it in
           // place for subsequent polling passes; only a bounded failure becomes
           // a visible rejection.
@@ -3969,7 +4526,7 @@ export class HiveManager {
             continue;
           }
           this.outboxParseRetries.delete(full);
-          rejected += Number(this.rejectOutboxFile(
+          rejected += Number(await this.rejectOutboxFile(
             outbox, full, id, f,
             'parse-failed',
             `malformed JSON after ${attempts} attempts`,
@@ -4015,47 +4572,47 @@ export class HiveManager {
           if (partial.subject !== undefined && typeof partial.subject !== 'string') throw new Error('unroutable: subject must be a string');
           if (partial.body !== undefined && typeof partial.body !== 'string') throw new Error('unroutable: body must be a string');
           if (!partial.subject?.trim() && !partial.body?.trim()) throw new Error('unroutable: subject and body are both empty');
-          const msg = this.normalize(partial, id);
+          const fileId = partial.id === undefined || partial.id === null ? this.outboxFileMailId(id, f, full, outboxText) : undefined;
+          const msg = this.normalize(fileId ? { ...partial, id: fileId } : partial, id);
           msg.from = id; // sender is authoritative — the owning directory
           // HIVE-DUP-DONE-MAIL: an exact repeat within the window is archived, not delivered. The
           // key is taken before routeMessage, which may prefix the subject. A message whose sender
           // set its own id is left to the mail ledger's §4.1 admission, which already drops a
           // same-id same-content resend (mail-dedup) and reassigns a colliding id; this check covers
           // the case §4.1 cannot see: no id, so every rewrite of the file got a fresh one.
-          const dedup = this.outboxDedupEntries(root);
+          const dedup = await this.outboxDedupEntries(root);
+          this.stopIfDisposed();
           const key = outboxDedupKey(id, msg);
           const prior = partial.id === undefined || partial.id === null ? dedup.get(key) : undefined;
           if (prior) {
-            const kept = this.archiveDuplicateOutbox(outbox, full, id, f);
+            if (prior.id === msg.id) { await this.archiveDeliveredOutbox(outbox, full, id, f); continue; }
+            const keptName = `${f}.duplicate-${outboxDedupClock.now()}`;
+            let kept: string | null = keptName;
             const firstAt = new Date(prior.ts).toISOString();
-            // Jim M1: never silent. Tell the sender, as a rejection does: an intended identical repeat
-            // must be resent with changed text, and "it vanished from outbox/" is answered at its source.
-            const notice = this.normalize({
-              to: id,
-              act: 'inform',
-              in_reply_to: null,
-              subject: `[duplicate not delivered] ${f}`,
-              body: `The hive router did not deliver ${f}: it repeats ${prior.id} (delivered ${firstAt}) exactly (same to, act, reply-to, subject and body, within ${OUTBOX_DEDUP_WINDOW_MS / 60_000} minutes). The first one WAS delivered: a file gone from outbox/ was delivered (it moves to outbox/.sent/). This repeat is kept as outbox/.sent/${kept ?? f}. To send it again on purpose, change its text.`
-            }, 'system');
-            const notified = this.deliver(notice, id);
+            const notice = this.duplicateNotice(id, f, prior.id, firstAt, keptName);
+            const owed = await this.writeOwedNotice(outbox, f, { kind: 'duplicate', id: notice.id, kept: keptName, priorId: prior.id, firstAt });
+            kept = await this.archiveDuplicateOutbox(outbox, full, id, f, keptName);
+            if (kept === null) notice.body = notice.body.replace(`outbox/.sent/${keptName}`, `outbox/.sent/${f}`);
+            const notified = await this.runRouteAsync(this.deliverSteps(notice, id));
             this.emitMessage(notice, notified ? [id] : []);
+            await this.dropOwedNotice(owed);
             this.appendLog({ kind: 'outbox-duplicate', from: id, to: msg.to, act: msg.act, file: f, firstId: prior.id, duplicateId: msg.id, firstAt, notified, noticeId: notice.id });
             continue;
           }
-          this.routeMessage(msg);
+          await this.runRouteAsync(this.routeMessageSteps(msg));
           routed++;
           if (partial.id === undefined || partial.id === null) {
-            dedup.set(key, { id: msg.id, ts: outboxDedupClock.now() });
-            this.saveOutboxDedup(root, dedup);
+            await this.recordOutboxDedup(root, key, { id: msg.id, ts: outboxDedupClock.now() });
           }
         } catch (error) {
           // A parsed payload that cannot route is terminal too: keep it visible,
           // rather than retrying it forever on every watcher hint and poll.
+          if (error instanceof HiveDisposedError) throw error;
           const reason = error instanceof Error ? error.message : String(error);
-          rejected += Number(this.rejectOutboxFile(outbox, full, id, f, 'route-failed', reason, error));
+          rejected += Number(await this.rejectOutboxFile(outbox, full, id, f, 'route-failed', reason, error));
           continue;
         }
-        this.archiveDeliveredOutbox(outbox, full, id, f);
+        await this.archiveDeliveredOutbox(outbox, full, id, f);
       }
     }
     // A file removed by its writer or routed successfully must not leave a stale
@@ -4079,6 +4636,7 @@ export class HiveManager {
     }
     if (routed > 0 || rejected > 0 || archived > 0) {
     }
+    await this.compactOutboxDedup(root);
     return routed;
   }
 
@@ -4101,7 +4659,7 @@ export class HiveManager {
     return root && existsSync(join(root, 'board.md')) ? readFileSync(join(root, 'board.md'), 'utf8') : '';
   }
   /** The task ledger for readers: a shared, deep-frozen object (read-only; mutate through
-   *  tasksForMutation / writeTasks). `fresh` skips the revalidate window (a stat still decides). */
+   *  addTask / patchTask / deleteTask / writeTasks). `fresh` skips the revalidate window (a stat still decides). */
   tasks(fresh = false): unknown {
     const root = this.root();
     if (!root) return { tasks: [] };
@@ -4166,10 +4724,6 @@ export class HiveManager {
     const root = this.root();
     return root ? this.readAuthoritativeJson(join(root, 'registry.json'), () => this.emptyRegistry()) : this.emptyRegistry();
   }
-  private tasksForMutation(): { tasks?: HiveTask[] } {
-    const root = this.root();
-    return root ? this.readAuthoritativeJson(join(root, 'tasks.json'), () => ({ tasks: [] })) : { tasks: [] };
-  }
 
   /** Persist the task ledger to hive/tasks.json. Mirrors the board/message persist
    *  pattern: write JSON, log the change.
@@ -4183,81 +4737,195 @@ export class HiveManager {
    *
    *  Deleting a card still works: the incoming list IS the membership, so a card
    *  dropped from it (TasksKanban dismiss, the voice delete_task action) is
-   *  gone. Merging protects fields, never card membership. */
-  writeTasks(tasks: HiveTask[], source: TaskEditSource = 'ipc'): void {
-    const root = this.root();
-    if (!root) return;
-    this.ensureHive();
-    const path = join(root, 'tasks.json');
-    const current = this.readAuthoritativeJson<{ tasks?: unknown }>(path, () => ({ tasks: [] }));
-    const merged = mergeTaskLedger(current?.tasks, tasks);
-    // ZT-I3 (Jim C1): validate the CHANGE, not the file. Refuse only an error this write
-    // would introduce; an error a hand edit already put in the file never blocks an
-    // unrelated UI, Slack, webhook, voice or auto-move write.
-    const introduced = introducedErrors(validateLedger(current?.tasks), validateLedger(merged));
-    if (introduced.length > 0) {
-      this.appendLog({ kind: 'task-ledger-refused', source, errors: introduced.map((i) => i.key) });
-      throw new TaskLedgerInvalidError(introduced);
+   *  gone. Merging protects fields, never card membership.
+   *
+   *  LAG-TASKS-WRITE-SYNC-READ-108: queued (see enqueueTaskJob); resolves once the write landed. */
+  writeTasks(tasks: HiveTask[], source: TaskEditSource = 'ipc'): Promise<void> {
+    return this.enqueueTaskJob(async () => { await this.ledgerWrite(source, () => ({ next: tasks, result: undefined })); });
+  }
+
+  /**
+   * LAG-TASKS-WRITE-SYNC-READ-108: every card write ran its read-modify-write with sync fs on
+   * Electron main (tasks.json read twice, the sync atomic write, the archive's stat, read and
+   * fsync'd append, the guard's sidecar, and ensureHive's bootstrap rewrite of PROTOCOL.md,
+   * COMMANDS.md, the registry check and the bin shims). Card writes now run as jobs in ONE serial
+   * queue with fs.promises only. A job reads the ledger itself, so a patch given as a function of
+   * the current card is computed from what the job before it wrote. A job that throws rejects its
+   * own caller only. After dispose() a queued or later job is refused (HiveDisposedError) and
+   * nothing is written; drainReads() waits for the queue. The write no longer runs ensureHive():
+   * the root folder is created if missing, nothing else (the bootstrap stays with startup, the
+   * home change, onboarding and every agent spawn).
+   */
+  private taskQueue: Promise<void> = Promise.resolve();
+  /** Test seam: called with 'merged' after each merge (before the write) and 'written' right after the rename. */
+  __taskWriteHookForTest: ((phase: 'merged' | 'written') => void) | null = null;
+  /** Re-merges allowed when an outside writer changed tasks.json during a write (then it is refused). */
+  static readonly TASK_WRITE_REMERGES = 3;
+  private enqueueTaskJob<T>(job: () => Promise<T>): Promise<T> {
+    if (this.readsRefused) return Promise.reject(new HiveDisposedError('tasks.json'));
+    this.asyncReads++;
+    const run = this.taskQueue.then(async () => {
+      if (this.readsRefused) throw new HiveDisposedError('tasks.json');
+      return await job();
+    });
+    this.taskQueue = run.then(() => undefined, () => undefined);
+    return run.finally(() => {
+      if (--this.asyncReads === 0) for (const done of this.readDrained.splice(0)) done();
+    });
+  }
+  /** The hive-owned async writer (a test seam: tests fault-inject it). `commit` runs before the rename. */
+  private async atomicWriteJsonAsync(p: string, text: string, commit?: () => Promise<boolean>): Promise<boolean> {
+    try { return await atomicWriteTextAsync(p, text, commit); } finally { this.invalidateAuthorityCache(p); }
+  }
+  /** tasks.json's text, or null when it is missing. Inside a job: the job is the counted read. */
+  private async readTasksText(p: string): Promise<string | null> {
+    try { return await readFileTracked(p, 'utf8'); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw new Error(`Hive authority ${basename(p)} could not be read: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const data = { tasks: merged };
-    this.atomicWriteJson(path, data);
-    // Jim C4: recorded only after the rename succeeded (a throw above records nothing), with
-    // the exact bytes atomicWriteJson wrote, so the watcher does not re-attribute it to 'file'.
-    try { this.ledgerGuard.recordApiWrite(JSON.stringify(data, null, 2), merged, source); }
-    catch (e) { try { this.appendLog({ kind: 'task-meta-write-failed', error: String(e) }); } catch { /* noop */ } }
-    this.appendLog({ kind: 'tasks', count: merged.length, source });
+  }
+  private async parseTasksText(p: string, text: string | null): Promise<HiveTask[]> {
+    if (text === null) return [];
+    let parsed: { tasks?: unknown };
+    try { parsed = JSON.parse(text) as { tasks?: unknown }; } catch {
+      // The corrupt-file quarantine, notice and throw, exactly as the synchronous reader.
+      await this.readAuthoritativeJsonAsync<{ tasks?: unknown }>(p, () => ({ tasks: [] }));
+      throw new Error(`Hive authority ${basename(p)} changed while it was read`);
+    }
+    return Array.isArray(parsed?.tasks) ? parsed.tasks as HiveTask[] : [];
+  }
+  /**
+   * One card write, inside a queue job: read, `mutate` (null = nothing to write), merge, validate
+   * (ZT-I3), then the atomic write. Before the rename the file is read again: if an outside writer
+   * changed it since this job read it, the temp file is dropped and the job re-merges against the
+   * new file, up to TASK_WRITE_REMERGES times; then it is refused (TaskLedgerBusyError) and the
+   * outside edit stays. The guard expects the bytes before the rename (Jim C4 moved: a watch check
+   * that runs between the rename and this continuation attributes them to the API). The read cache
+   * is set to the written ledger only once the write landed.
+   */
+  private async ledgerWrite<T>(source: TaskEditSource, mutate: (tasks: HiveTask[]) => { next: HiveTask[] | null; result: T } | Promise<{ next: HiveTask[] | null; result: T }>): Promise<T> {
+    const root = this.root();
+    if (!root) return (await mutate([])).result;
+    const path = join(root, 'tasks.json');
+    for (let pass = 0; ; pass++) {
+      const text = await this.readTasksText(path);
+      const current = await this.parseTasksText(path, text);
+      const { next, result } = await mutate(current);
+      if (!next) return result;
+      const merged = mergeTaskLedger(current, next);
+      // ZT-I3 (Jim C1): validate the CHANGE, not the file. Refuse only an error this write
+      // would introduce; an error a hand edit already put in the file never blocks an
+      // unrelated UI, Slack, webhook, voice or auto-move write.
+      const introduced = introducedErrors(validateLedger(current), validateLedger(merged));
+      if (introduced.length > 0) {
+        this.appendLog({ kind: 'task-ledger-refused', source, errors: introduced.map((i) => i.key) });
+        throw new TaskLedgerInvalidError(introduced);
+      }
+      this.__taskWriteHookForTest?.('merged');
+      const content = JSON.stringify({ tasks: merged }, null, 2);
+      if (text === null) await fsPromises.mkdir(root, { recursive: true });
+      const hash = this.ledgerGuard.expectApiWrite(content, source);
+      let changed = false;
+      let landed: boolean;
+      try {
+        landed = await this.atomicWriteJsonAsync(path, content, async () => {
+          if (this.readsRefused) return false;
+          if ((await this.readTasksText(path)) === text) return true;
+          changed = true;
+          return false;
+        });
+      } catch (error) { this.ledgerGuard.forgetApiWrite(hash); throw error; }
+      if (!landed) {
+        this.ledgerGuard.forgetApiWrite(hash);
+        if (!changed) throw new HiveDisposedError(path);
+        if (pass >= HiveManager.TASK_WRITE_REMERGES) {
+          this.appendLog({ kind: 'task-ledger-busy', source, remerges: pass });
+          throw new TaskLedgerBusyError(pass + 1);
+        }
+        continue;
+      }
+      this.__taskWriteHookForTest?.('written');
+      await this.installTasksCache(path, content);
+      try {
+        const registry = await this.readAuthoritativeJsonCachedAsync<Registry>(join(root, 'registry.json'), () => this.emptyRegistry());
+        const archived = await this.archivedAsync(root).catch(() => new Map<string, Record<string, unknown>>());
+        await this.ledgerGuard.applyApiWrite(hash, merged, source, { agentIds: new Set(Object.keys(registry?.agents ?? {})), archivedIds: new Set(archived.keys()) });
+      } catch (e) { try { this.appendLog({ kind: 'task-meta-write-failed', error: String(e) }); } catch { /* noop */ } }
+      this.appendLog({ kind: 'tasks', count: merged.length, source });
+      return result;
+    }
+  }
+  /** The read cache holds what the job just wrote (parsed from the written bytes, never the
+   *  callers' objects), so a tasks() right after the write is served from memory. */
+  private async installTasksCache(path: string, content: string): Promise<void> {
+    const generation = this.invalidateAuthorityCache(path);
+    const st = await fsPromises.stat(path).catch(() => null);
+    if (!st || (this.authorityGeneration.get(path) ?? 0) !== generation) return;
+    this.authorityCache.set(path, { key: provenStatKey(st, this.authorityWall()), value: authorityDeepFreeze(JSON.parse(content)), checkedAt: this.authorityNow() });
+    this.ensureAuthorityFallback();
+    this.watchAuthority(path);
   }
 
   /** Append one card against the latest on-disk ledger. Renderer callers must
    *  use this instead of re-writing a collection they read before another
-   *  source (webhook, Slack, god, voice) added work. Idempotent by task id. */
-  addTask(task: HiveTask, source: TaskEditSource = 'ipc'): boolean {
-    const ledger = this.tasksForMutation();
-    const tasks = Array.isArray(ledger?.tasks) ? ledger.tasks : [];
-    if (tasks.some((current) => current?.id === task.id)) return false;
-    // TASKS-JSON-SPLIT: ids stay unique across hot and the archive.
-    const root = this.root();
-    if (root && this.archived(root).has(task.id)) return false;
-    this.writeTasks([...tasks, task], source);
-    return true;
+   *  source (webhook, Slack, god, voice) added work. Idempotent by task id.
+   *  Resolves false when the id is taken (hot or archived), true once the card landed. */
+  addTask(task: HiveTask, source: TaskEditSource = 'ipc'): Promise<boolean> {
+    return this.enqueueTaskJob(async () => {
+      const root = this.root();
+      // TASKS-JSON-SPLIT: ids stay unique across hot and the archive.
+      if (root && (await this.archivedAsync(root)).has(task.id)) return false;
+      return await this.ledgerWrite(source, (tasks) => tasks.some((current) => current?.id === task.id)
+        ? { next: null, result: false }
+        : { next: [...tasks, task], result: true });
+    });
   }
 
   /** Patch one card against the latest on-disk ledger, preserving unrelated
    *  cards and fields (notably webhook.tokenHash and Slack thread metadata).
-   *  With duplicate ids the FIRST card is the one patched (the shared rule). */
-  patchTask(id: string, patch: Partial<Omit<HiveTask, 'id'>>, source: TaskEditSource = 'ipc'): boolean {
-    const ledger = this.tasksForMutation();
-    const tasks = Array.isArray(ledger?.tasks) ? ledger.tasks : [];
-    const index = tasks.findIndex((task) => task?.id === id);
-    if (index < 0) {
-      // TASKS-JSON-SPLIT: an archived card is revived: hot is written first, then the
-      // tombstone, so a crash in between leaves it in both (hot wins), never in neither.
+   *  With duplicate ids the FIRST card is the one patched (the shared rule).
+   *  `patch` may be a function of the current card: it is computed inside the queued job, from
+   *  the card as the job before this one left it (the ledger op's appendNote/appendResult). */
+  patchTask(id: string, patch: TaskPatch, source: TaskEditSource = 'ipc'): Promise<boolean> {
+    return this.enqueueTaskJob(async () => {
       const root = this.root();
-      const old = root ? this.archived(root).get(id) : undefined;
-      if (!root || !old) return false;
-      // revivedAt restarts the keep window, so the next pass does not move it straight back.
-      const now = Date.now();
-      this.writeTasks([...tasks, { ...(old as unknown as HiveTask), revivedAt: new Date(now).toISOString(), ...patch, id }], source);
-      appendRevived(root, id, now);
-      this.archiveCache = null;
-      return true;
-    }
-    const next = tasks.slice();
-    next[index] = { ...tasks[index], ...patch, id };
-    this.writeTasks(next, source);
-    return true;
+      let revived: number | null = null;
+      const ok = await this.ledgerWrite(source, async (tasks) => {
+        revived = null;
+        const index = tasks.findIndex((task) => task?.id === id);
+        if (index < 0) {
+          // TASKS-JSON-SPLIT: an archived card is revived: hot is written first, then the
+          // tombstone, so a crash in between leaves it in both (hot wins), never in neither.
+          const old = root ? (await this.archivedAsync(root)).get(id) as unknown as HiveTask | undefined : undefined;
+          if (!root || !old) return { next: null, result: false };
+          // revivedAt restarts the keep window, so the next pass does not move it straight back.
+          const now = Date.now();
+          revived = now;
+          const p = typeof patch === 'function' ? patch(old) : patch;
+          return { next: [...tasks, { ...old, revivedAt: new Date(now).toISOString(), ...p, id }], result: true };
+        }
+        const next = tasks.slice();
+        const p = typeof patch === 'function' ? patch(tasks[index]) : patch;
+        // A function patch that finds nothing to change writes nothing (the card is still there: true).
+        if (typeof patch === 'function' && Object.keys(p).length === 0) return { next: null, result: true };
+        next[index] = { ...tasks[index], ...p, id };
+        return { next, result: true };
+      });
+      if (ok && root && revived !== null) {
+        await appendRevivedAsync(root, id, revived);
+        this.noteArchiveWrite(root, null, (cards) => { cards.delete(id); });
+      }
+      return ok;
+    });
   }
 
   /** Delete only the named card from the latest on-disk ledger. With duplicate ids only the
    *  FIRST card (the one every reader shows) is deleted; a later twin stays for god (Jim S2). */
-  deleteTask(id: string, source: TaskEditSource = 'ipc'): boolean {
-    const ledger = this.tasksForMutation();
-    const tasks = Array.isArray(ledger?.tasks) ? ledger.tasks : [];
-    const at = tasks.findIndex((task) => task?.id === id);
-    const next = at < 0 ? tasks : [...tasks.slice(0, at), ...tasks.slice(at + 1)];
-    if (next.length === tasks.length) return false;
-    this.writeTasks(next, source);
-    return true;
+  deleteTask(id: string, source: TaskEditSource = 'ipc'): Promise<boolean> {
+    return this.enqueueTaskJob(async () => await this.ledgerWrite(source, (tasks) => {
+      const at = tasks.findIndex((task) => task?.id === id);
+      return at < 0 ? { next: null, result: false } : { next: [...tasks.slice(0, at), ...tasks.slice(at + 1)], result: true };
+    }));
   }
 
   /** ZT-I3: start watching tasks.json (the guard's first check runs at once). */
@@ -4266,9 +4934,12 @@ export class HiveManager {
     this.ledgerGuard.start();
     // TASKS-JSON-SPLIT: after the guard's first check (fresh statusSince), then hourly.
     this.stopArchivePass();
-    try { this.archivePass(); } catch (e) { try { this.appendLog({ kind: 'task-archive-failed', error: String(e) }); } catch { /* noop */ } }
+    this.archivePass().catch((e) => { try { this.appendLog({ kind: 'task-archive-failed', error: String(e) }); } catch { /* noop */ } });
+    // LAG-SYNC-IO-107: read the archive off-thread now, so the first reader finds it cached.
+    const root = this.root();
+    if (root) { this.ensureArchiveFallback(); void this.revalidateArchiveAsync(root); }
     this.archiveTimer = setInterval(() => {
-      try { this.archivePass(); } catch (e) { try { this.appendLog({ kind: 'task-archive-failed', error: String(e) }); } catch { /* noop */ } }
+      this.archivePass().catch((e) => { try { this.appendLog({ kind: 'task-archive-failed', error: String(e) }); } catch { /* noop */ } });
     }, ARCHIVE_PASS_MS);
     this.archiveTimer.unref?.();
   }
@@ -4278,38 +4949,71 @@ export class HiveManager {
   }
   private stopArchivePass(): void {
     if (this.archiveTimer) { clearInterval(this.archiveTimer); this.archiveTimer = null; }
+    if (this.archiveFallbackTimer) { clearInterval(this.archiveFallbackTimer); this.archiveFallbackTimer = null; }
   }
 
   /**
    * TASKS-JSON-SPLIT: move old done cards from hot tasks.json to the append-only archive.
    * Append first, then rewrite hot without them (a crash leaves a card in both; hot wins).
    * The first pass that moves anything on a hive without tasks-archive/ is the migration:
-   * it copies tasks.json to tasks.pre-split-<ts>.json first. Returns the ids moved.
+   * it copies tasks.json to tasks.pre-split-<ts>.json first. Resolves to the ids moved.
+   * LAG-TASKS-WRITE-SYNC-READ-108: a queued job with no synchronous fs.
    */
-  archivePass(now: number = Date.now()): string[] {
-    const root = this.root();
-    if (!root || !existsSync(join(root, 'tasks.json'))) return [];
-    const hot = this.tasksForMutation();
-    const tasks = Array.isArray(hot?.tasks) ? hot.tasks : [];
-    let meta: Record<string, CardMeta> = {};
-    try { meta = this.ledgerGuard.taskMeta().cards ?? {}; } catch { /* doneAt only */ }
-    const ids = new Set(planArchive(tasks, meta, now));
-    if (ids.size === 0) return [];
-    if (!existsSync(join(root, ARCHIVE_DIR))) {
-      const backup = `tasks.pre-split-${now}.json`;
-      copyFileSync(join(root, 'tasks.json'), join(root, backup));
-      this.appendLog({ kind: 'task-archive-migrate', backup, cards: tasks.length });
-    }
-    const moving = tasks.filter((t) => ids.has(t.id));
-    appendArchived(root, moving, now);
-    this.archiveCache = null;
-    // Only a card that reads back from the archive exactly as it was leaves hot: an append
-    // that did not land whole (torn, partial, unreadable) keeps the card hot (Jim MUST).
-    const back = readArchive(root);
-    const landed = new Set(moving.filter((t) => JSON.stringify(back.get(t.id)) === JSON.stringify(t)).map((t) => t.id));
-    if (landed.size > 0) this.writeTasks(tasks.filter((t) => !landed.has(t.id)), 'archive');
-    this.appendLog({ kind: 'task-archive', moved: landed.size, ...(landed.size < ids.size ? { kept: [...ids].filter((id) => !landed.has(id)) } : {}) });
-    return [...landed];
+  archivePass(now: number = Date.now()): Promise<string[]> {
+    return this.enqueueTaskJob(async () => {
+      const root = this.root();
+      if (!root) return [];
+      const hotPath = join(root, 'tasks.json');
+      const text = await this.readTasksText(hotPath);
+      if (text === null) return [];
+      const tasks = await this.parseTasksText(hotPath, text);
+      await this.ledgerGuard.primeMetaAsync(root);
+      let meta: Record<string, CardMeta> = {};
+      try { meta = this.ledgerGuard.taskMeta().cards ?? {}; } catch { /* doneAt only */ }
+      const ids = new Set(planArchive(tasks, meta, now));
+      if (ids.size === 0) return [];
+      if (!(await fsPromises.stat(join(root, ARCHIVE_DIR)).then(() => true, () => false))) {
+        const backup = `tasks.pre-split-${now}.json`;
+        await fsPromises.writeFile(join(root, backup), text);
+        this.appendLog({ kind: 'task-archive-migrate', backup, cards: tasks.length });
+      }
+      const moving = tasks.filter((t) => ids.has(t.id));
+      const mark = await appendArchivedAsync(root, moving, now);
+      // Only a card that reads back from the archive exactly as it was leaves hot: an append
+      // that did not land whole (torn, partial, unreadable) keeps the card hot (Jim MUST).
+      // LAG-SYNC-IO-107: landedCards reads back the appended bytes, and the whole archive only when
+      // they do not settle it.
+      let landed: Set<string>;
+      try {
+        const read = await landedCardsAsync(root, mark, moving);
+        landed = read.landed;
+        this.noteArchiveWrite(root, read.full as Map<string, Record<string, unknown>> | null, (cards) => {
+          for (const t of moving) if (landed.has(t.id)) cards.set(t.id, JSON.parse(JSON.stringify(t)) as Record<string, unknown>);
+        });
+      } catch (e) { this.archiveCache = null; throw e; }
+      // The hot rewrite removes the landed cards from the ledger as it is NOW (a card added or
+      // edited since the plan stays as it is).
+      if (landed.size > 0) await this.ledgerWrite('archive', (cur) => ({ next: cur.filter((t) => !landed.has(t?.id)), result: undefined }));
+      this.appendLog({ kind: 'task-archive', moved: landed.size, ...(landed.size < ids.size ? { kept: [...ids].filter((id) => !landed.has(id)) } : {}) });
+      return [...landed];
+    });
+  }
+
+  /** The archived cards with no synchronous fs (card writes): the cache while fresh, else the
+   *  archive read off-thread, installed unless an archive write or another reader overtook it. */
+  private async archivedAsync(root: string): Promise<Map<string, Record<string, unknown>>> {
+    const now = this.authorityNow();
+    const c = this.archiveCache;
+    if (c && c.root === root && now - c.checkedAt >= 0 && now - c.checkedAt < HiveManager.ARCHIVE_REVALIDATE_MS) return c.cards;
+    const gen = archiveWriteGen();
+    const got = await readArchiveAsync(root);
+    if (!got) throw new Error('tasks archive could not be read');
+    if (this.archiveCache !== c || gen !== archiveWriteGen()) return got.cards as Map<string, Record<string, unknown>>;
+    if (c && c.root === root && c.stamp === got.stamp) { c.checkedAt = now; return c.cards; }
+    const cards = got.cards as Map<string, Record<string, unknown>>;
+    this.archiveCache = { root, stamp: got.stamp, cards, checkedAt: now };
+    this.ensureArchiveFallback();
+    return cards;
   }
 
   /** The archived cards, cached by the archive's file stamp (it changes about once an hour), which
@@ -4322,7 +5026,63 @@ export class HiveManager {
     if (c && c.root === root && c.stamp === stamp) { c.checkedAt = now; return c.cards; }
     const cards = readArchive(root);
     this.archiveCache = { root, stamp, cards, checkedAt: now };
+    this.ensureArchiveFallback();
     return cards;
+  }
+
+  /**
+   * LAG-SYNC-IO-107: one of main's own archive writes, applied to the cached cards in memory.
+   * The cache used to be dropped here, so the next reader on Electron main read the whole archive
+   * again (megabytes, synchronously). `full` is the archive as just read back, when the write's
+   * caller had to read it; otherwise `apply` makes the write's change on a copy of the cached
+   * cards, exactly as the archive's lines would (a card line sets its id, a tombstone deletes
+   * it). The map is always a new one: readers compare it by identity. With no fresh cache to
+   * apply to, the cache is dropped as before. The files are then re-read off-thread.
+   */
+  private noteArchiveWrite(root: string, full: Map<string, Record<string, unknown>> | null, apply: (cards: Map<string, Record<string, unknown>>) => void): void {
+    const now = this.authorityNow();
+    const c = this.archiveCache;
+    if (full) this.archiveCache = { root, stamp: null, cards: full, checkedAt: now };
+    else if (c && c.root === root && now - c.checkedAt >= 0 && now - c.checkedAt < HiveManager.ARCHIVE_REVALIDATE_MS) {
+      const cards = new Map(c.cards);
+      apply(cards);
+      this.archiveCache = { root, stamp: null, cards, checkedAt: now };
+    } else this.archiveCache = null;
+    this.ensureArchiveFallback();
+    void this.revalidateArchiveAsync(root);
+  }
+
+  private ensureArchiveFallback(): void {
+    if (this.archiveFallbackTimer) return;
+    this.archiveFallbackTimer = setInterval(() => { void this.revalidateArchiveAsync(); }, HiveManager.ARCHIVE_FALLBACK_MS);
+    this.archiveFallbackTimer.unref?.();
+  }
+
+  /**
+   * LAG-SYNC-IO-107: check the archive's stamp, and re-read the archive when it changed, off the
+   * main thread; `prime` names the root when nothing is cached yet. An unchanged stamp renews the
+   * cache's last check. The result is dropped when the cache was replaced meanwhile (a reader's
+   * own synchronous read, an archive write) or this process appended during the read: the write
+   * is the last word. Tests that drive the authority clock revalidate synchronously, as before.
+   */
+  private async revalidateArchiveAsync(prime?: string): Promise<void> {
+    if (this.archiveRevalidating || this.authorityTestClock) return;
+    const c = this.archiveCache;
+    const root = c?.root ?? prime;
+    if (!root) return;
+    this.archiveRevalidating = true;
+    try {
+      const gen = archiveWriteGen();
+      const got = await readArchiveTextsAsync(root).catch(() => null);
+      if (!got || this.archiveCache !== c || gen !== archiveWriteGen()) return;
+      if (c && c.stamp === got.stamp) { c.checkedAt = this.authorityNow(); return; }
+      this.archiveCache = { root, stamp: got.stamp, cards: parseArchive(got.texts) as Map<string, Record<string, unknown>>, checkedAt: this.authorityNow() };
+      this.ensureArchiveFallback();
+    } finally { this.archiveRevalidating = false; }
+  }
+  /** Test seam: one archive revalidation, awaited. */
+  async __revalidateArchiveForTests(): Promise<void> {
+    await this.revalidateArchiveAsync(this.root() ?? undefined);
   }
 
   /** TASKS-JSON-SPLIT: hot plus archive (hot wins), for readers that need any card ever made:
@@ -4363,7 +5123,7 @@ export class HiveManager {
   }
 
   /** tasks-revive: move one archived card back to hot unchanged. False when it is not archived. */
-  reviveTask(id: string, source: TaskEditSource = 'ipc'): boolean {
+  reviveTask(id: string, source: TaskEditSource = 'ipc'): Promise<boolean> {
     return this.patchTask(id, {}, source);
   }
   memory(id: string): string {
@@ -4692,11 +5452,39 @@ export class HiveManager {
    * registry agents (the agent listed owes the reply). Data only: nothing here ever wakes anyone.
    */
   mailObligations(): MailObligationsAgent[] {
-    const reg = this.registry();
-    const agents = Object.keys(reg.agents ?? {})
+    return mailObligationsView(this.mail, this.obligationAgents(this.registry()));
+  }
+  /**
+   * LAG-SYNC-IO-107: `mailObligations` for the `hive:mailObligations` poll, with no synchronous
+   * fs on the main thread: the roster comes from the authority cache (refreshed off-thread when
+   * it has expired) and the ledgers through `MailLedger.obligationReader`. Same view.
+   */
+  async mailObligationsAsync(): Promise<MailObligationsAgent[]> {
+    const agents = this.obligationAgents(await this.registryAsync());
+    return mailObligationsView(await this.mail.obligationReader(agents.map((a) => a.id)), agents);
+  }
+  private obligationAgents(reg: Registry): Array<{ id: string; name?: string }> {
+    return Object.keys(reg.agents ?? {})
       .filter((id) => Object.prototype.hasOwnProperty.call(reg.agents, id) && !reg.agents[id]?.archived)
       .map((id) => ({ id, name: reg.agents[id]?.name }));
-    return mailObligationsView(this.mail, agents);
+  }
+  /** `registry()` without a synchronous stat or read while the roster is cached: an expired
+   *  entry is revalidated off the main thread first. A missing, corrupt or unreadable roster is
+   *  not cached, so `registry()` then answers for it exactly as it always did. */
+  private async registryAsync(): Promise<Registry> {
+    const root = this.root();
+    if (root) {
+      const p = join(root, 'registry.json');
+      const c = this.authorityCache.get(p);
+      const age = c ? this.authorityNow() - c.checkedAt : -1;
+      if (!c || age < 0 || age >= HiveManager.AUTHORITY_REVALIDATE_MS) {
+        await this.refreshAuthority(p);
+        // HIVE-DISPOSE-INFLIGHT-REARM: the refresh swallows the refusal, and registry() below would
+        // then read the roster synchronously from a folder the caller is about to delete or copy.
+        if (this.readsRefused) throw new HiveDisposedError(p);
+      }
+    }
+    return this.registry();
   }
 
   /**
@@ -4723,7 +5511,7 @@ export class HiveManager {
     const ask = (agentId: string): MailLedgerDoc['entries'][string] | null => {
       try {
         if (!this.mail.hasAgent(agentId)) return null;
-        const e = this.mail.ledger(agentId).entries[id];
+        const e = this.mail.entry(agentId, id);
         return e && replyTracked(e) ? e : null;
       } catch { return null; }
     };
@@ -4784,6 +5572,19 @@ export class HiveManager {
    * reason. Data only: nothing wakes, no mail.
    */
   autoCloseStaleObligations(runningVersion: string | null, now: number = Date.now()): StaleObligation[] {
+    // LAG-NAMED-STALLS-RESIDUAL-108: while the release runs and the ledgers are being read off the
+    // main thread (readReleaseRunsAhead), this sweep closes nothing and runs once they are loaded.
+    if (this.releaseRunsLoading) {
+      if (!this.releaseSweepWaiting) {
+        this.releaseSweepWaiting = true;
+        void this.releaseRunsLoading.then(() => {
+          this.releaseSweepWaiting = false;
+          if (this.readsRefused) return;
+          try { this.autoCloseStaleObligations(runningVersion); } catch (e) { console.error('[stale requests]', e); }
+        });
+      }
+      return [];
+    }
     const reg = this.registry();
     const docs: Record<string, MailLedgerDoc> = {};
     for (const id of Object.keys(reg.agents ?? {})) {
@@ -4848,7 +5649,7 @@ export class HiveManager {
     const agents = Object.keys(this.registry().agents ?? {});
     for (const id of ids) {
       for (const agentId of agents) {
-        if (!this.mail.ledger(agentId).entries[id]) continue;
+        if (!this.mail.entry(agentId, id)) continue;
         for (const c of this.mail.autoCloseObligation(agentId, id, CLEANUP_183_REASON)) closed.push({ agentId, id: c });
       }
     }
@@ -4920,16 +5721,24 @@ export class HiveManager {
    * REQUESTS-TAB-STALE: the first start of each packaged release on this hive, kept in
    * `state/app-releases.json`. Seeded once from the `app-start` rows of the logs (rotated files
    * included); the running version is added at its first sweep if no row has it.
+   *
+   * LAG-NAMED-STALLS-RESIDUAL-108: the packaged app reads them ahead (readReleaseRunsAhead), and
+   * from then on this answers from memory and writes the file off the main thread. Without the
+   * read-ahead (a direct caller) it reads, seeds and writes here, synchronously, as before.
    */
   private releaseRuns(runningVersion: string | null): ReleaseRun[] {
     const root = this.root();
     if (!root) return [];
+    const runs = (of: Record<string, number>): ReleaseRun[] => Object.entries(of).filter(([, at]) => typeof at === 'number').map(([version, firstRunAt]) => ({ version, firstRunAt }));
+    const mem = this.releaseRunsMem?.root === root ? this.releaseRunsMem : null;
+    if (mem) {
+      if (runningVersion && typeof mem.first[runningVersion] !== 'number') { mem.first[runningVersion] = Date.now(); mem.unsaved = true; }
+      this.saveReleaseRuns(mem);
+      return runs(mem.first);
+    }
     const file = join(root, 'state', 'app-releases.json');
     let first: Record<string, number> | null = null;
-    try {
-      const doc = JSON.parse(readFileSync(file, 'utf8')) as { firstRunAt?: unknown };
-      if (doc && typeof doc.firstRunAt === 'object' && doc.firstRunAt) first = { ...(doc.firstRunAt as Record<string, number>) };
-    } catch { /* absent or unreadable: seed from the logs */ }
+    try { first = HiveManager.releaseRunsIn(readFileSync(file, 'utf8')); } catch { /* absent or unreadable: seed from the logs */ }
     let changed = false;
     if (!first) {
       first = {};
@@ -4938,21 +5747,81 @@ export class HiveManager {
       for (const p of [...rotatedFiles(live).map((r) => r.path), live]) {
         let text = '';
         try { text = readFileSync(p, 'utf8'); } catch { continue; }
-        for (const line of text.split('\n')) {
-          if (!line.includes('"app-start"')) continue;
-          try {
-            const r = JSON.parse(line) as { kind?: unknown; packaged?: unknown; version?: unknown; ts?: unknown };
-            if (r.kind !== 'app-start' || r.packaged !== true || typeof r.version !== 'string' || typeof r.ts !== 'number') continue;
-            if (!(first[r.version] <= r.ts)) first[r.version] = r.ts;
-          } catch { /* a torn line */ }
-        }
+        HiveManager.foldAppStarts(first, text);
       }
     }
     if (runningVersion && typeof first[runningVersion] !== 'number') { first[runningVersion] = Date.now(); changed = true; }
     if (changed) {
       try { mkdirSync(join(root, 'state'), { recursive: true }); atomicWriteJsonFile(file, { v: 1, firstRunAt: first }); } catch { /* next sweep retries */ }
     }
-    return Object.entries(first).filter(([, at]) => typeof at === 'number').map(([version, firstRunAt]) => ({ version, firstRunAt }));
+    return runs(first);
+  }
+  /** The first runs in an `app-releases.json` text; null when it holds none (seed from the logs). */
+  private static releaseRunsIn(raw: string): Record<string, number> | null {
+    const doc = JSON.parse(raw) as { firstRunAt?: unknown };
+    return doc && typeof doc.firstRunAt === 'object' && doc.firstRunAt ? { ...(doc.firstRunAt as Record<string, number>) } : null;
+  }
+  /** One log file's packaged `app-start` rows, folded into the earliest start of each version. */
+  private static foldAppStarts(first: Record<string, number>, text: string): void {
+    for (const line of text.split('\n')) {
+      if (!line.includes('"app-start"')) continue;
+      try {
+        const r = JSON.parse(line) as { kind?: unknown; packaged?: unknown; version?: unknown; ts?: unknown };
+        if (r.kind !== 'app-start' || r.packaged !== true || typeof r.version !== 'string' || typeof r.ts !== 'number') continue;
+        if (!(first[r.version] <= r.ts)) first[r.version] = r.ts;
+      } catch { /* a torn line */ }
+    }
+  }
+  /** The release runs of `root` once read ahead; `unsaved`: the file does not hold them all yet. */
+  private releaseRunsMem: { root: string; first: Record<string, number>; unsaved: boolean; saving: boolean } | null = null;
+  private releaseRunsLoading: Promise<void> | null = null;
+  private releaseSweepWaiting = false;
+  /**
+   * LAG-NAMED-STALLS-RESIDUAL-108: read what the stale-requests sweep reads, off the main thread:
+   * `state/app-releases.json`, or when it is absent the `app-start` rows of every log (the hive
+   * folder listed and each file read asynchronously), and every registry agent's mail ledger. The
+   * packaged app calls this before it arms the beat; a sweep that finds the load in flight waits
+   * for it (autoCloseStaleObligations). Safe to call again: one load per hive folder.
+   */
+  readReleaseRunsAhead(): Promise<void> {
+    const root = this.root();
+    if (!root || this.releaseRunsMem?.root === root) return Promise.resolve();
+    if (this.releaseRunsLoading) return this.releaseRunsLoading;
+    const load: Promise<void> = this.loadReleaseRuns(root).catch(() => { /* the sweep reads them itself */ })
+      .then(() => { if (this.releaseRunsLoading === load) this.releaseRunsLoading = null; });
+    this.releaseRunsLoading = load;
+    return load;
+  }
+  private async loadReleaseRuns(root: string): Promise<void> {
+    const file = join(root, 'state', 'app-releases.json');
+    let first: Record<string, number> | null = null;
+    try { first = HiveManager.releaseRunsIn(await this.readTextAsync(file)); } catch { /* absent or unreadable: seed from the logs */ }
+    if (this.readsRefused) return;
+    const seeded = !first;
+    if (!first) {
+      first = {};
+      const live = join(root, 'log.jsonl');
+      for (const p of await this.countedRead(live, () => filesInOrderAsync(live))) {
+        let text = '';
+        try { text = await this.readTextAsync(p); } catch { if (this.readsRefused) return; continue; }
+        HiveManager.foldAppStarts(first, text);
+      }
+    }
+    try { await this.mail.warm(Object.keys(this.registry().agents ?? {})); } catch { /* the sweep loads what is not loaded */ }
+    if (this.readsRefused || this.root() !== root) return;
+    const mem = { root, first, unsaved: seeded, saving: false };
+    this.releaseRunsMem = mem;
+    this.saveReleaseRuns(mem);
+  }
+  /** Write the release runs off the main thread; a write that fails is tried again at the next sweep. */
+  private saveReleaseRuns(mem: NonNullable<HiveManager['releaseRunsMem']>): void {
+    if (mem.saving || !mem.unsaved) return;
+    mem.saving = true;
+    mem.unsaved = false;
+    const file = join(mem.root, 'state', 'app-releases.json');
+    const text = JSON.stringify({ v: 1, firstRunAt: mem.first }, null, 2);
+    void this.countedRead(file, async () => { await fsPromises.mkdir(join(mem.root, 'state'), { recursive: true }); await atomicWriteTextAsync(file, text); })
+      .then(() => { mem.saving = false; this.saveReleaseRuns(mem); }, () => { mem.saving = false; mem.unsaved = true; });
   }
 
   /**
@@ -5105,7 +5974,7 @@ export class HiveManager {
       try {
         const f = join(dir, n, 'agent.md');
         if (!readFileSync(f, 'utf8').includes(HiveManager.AGY_AGENT_MARK)) continue;
-        rmSync(join(dir, n), { recursive: true, force: true });
+        removePathLinkSafeSync(join(dir, n));
         removed++;
       } catch { /* not ours / unreadable: leave it */ }
     }
@@ -5228,7 +6097,7 @@ export class HiveManager {
     try {
       if (!existsSync(file)) return;
       if (!readFileSync(file, 'utf8').includes(HiveManager.AGY_AGENT_MARK)) return;
-      rmSync(dir, { recursive: true, force: true });
+      removePathLinkSafeSync(dir);
     } catch (e) {
       console.error('[hive] removeAgyAgent failed:', e);
     }
@@ -6321,20 +7190,10 @@ export class HiveManager {
         // Grow the window until it holds n+1 line starts (so we know the first line in it
         // is whole) or we have read the entire file.
         for (let want = Math.min(size, LOG_TAIL_WINDOW_BYTES); ; want = Math.min(size, want * 4)) {
-          const from = size - want;
           const buf = Buffer.alloc(want);
-          readSync(fd, buf, 0, want, from);
-          let text = buf.toString('utf8');
-          // A window that starts mid-file almost certainly starts mid-LINE. Drop that
-          // fragment: keeping it would hand back a corrupt row, and JSON.parse failing on
-          // it would surface as a bogus {raw} event rather than an error anyone notices.
-          if (from > 0) {
-            const nl = text.indexOf('\n');
-            if (nl === -1) { if (want >= size) return []; continue; }
-            text = text.slice(nl + 1);
-          }
-          const lines = text.split('\n').filter(Boolean);
-          if (lines.length >= n || want >= size) return lines.slice(-n).map(parse);
+          readSync(fd, buf, 0, want, size - want);
+          const rows = tailWindowRows(buf.toString('utf8'), want, size, n, parse);
+          if (rows) return rows;
         }
       } finally { if (fd !== null) closeSync(fd); }
     } catch {
@@ -6343,6 +7202,57 @@ export class HiveManager {
       const lines = readFileSync(file, 'utf8').trim().split('\n').filter(Boolean);
       return lines.slice(-n).map(parse);
     }
+  }
+
+  /** LAG-MAIN-SYNC-REMAINDER-108: logTail for the Log panel's poll (`hive:log`). The same rows,
+   *  with the folder listing, the stat, the open and the reads all off the main thread: the
+   *  synchronous tail listed the whole hive folder and opened the log on every poll. */
+  async logTailAsync(n = 200): Promise<unknown[]> {
+    const root = this.root();
+    if (!root || n <= 0) return [];
+    const log = join(root, 'log.jsonl');
+    let files: string[];
+    try { files = await this.countedRead(log, () => filesInOrderAsync(log)); }
+    catch (e) { if (e instanceof HiveDisposedError) return []; throw e; }
+    const parse = (l: string): unknown => { try { return JSON.parse(l); } catch { return { raw: l }; } };
+    let rows: unknown[] = [];
+    for (let i = files.length - 1; i >= 0 && rows.length < n; i--) {
+      // MAIL-EPOCHS-TEARDOWN-RACE-108: the open, the reads and the close are one counted read, so
+      // drainReads() waits for the handle. A disposed manager has no log to show: no rows.
+      const file = files[i], want = n - rows.length;
+      try { rows = [...await this.countedRead(file, () => this.fileTailAsync(file, want, parse)), ...rows]; }
+      catch (e) { if (e instanceof HiveDisposedError) return []; throw e; }
+    }
+    return rows;
+  }
+
+  /** fileTail, async. A file that is not there (no live log yet) has no rows. "Not there" means
+   *  what existsSync means in fileTail: the file cannot be reached, whatever the error code. A log
+   *  deleted while the writer still holds it stays listed on Windows and answers EPERM, not ENOENT. */
+  private async fileTailAsync(file: string, n: number, parse: (l: string) => unknown): Promise<unknown[]> {
+    if (n <= 0) return [];
+    let fh: fsPromises.FileHandle;
+    try { fh = await fsPromises.open(file, 'r'); }
+    catch {
+      try { await fsPromises.access(file); } catch { return []; }
+      return this.wholeFileTailAsync(file, n, parse);
+    }
+    try {
+      const size = (await fh.stat()).size;
+      if (size === 0) return [];
+      for (let want = Math.min(size, LOG_TAIL_WINDOW_BYTES); ; want = Math.min(size, want * 4)) {
+        const buf = Buffer.alloc(want);
+        await fh.read(buf, 0, want, size - want);
+        const rows = tailWindowRows(buf.toString('utf8'), want, size, n, parse);
+        if (rows) return rows;
+      }
+    } catch { return this.wholeFileTailAsync(file, n, parse); }
+    finally { await fh.close().catch(() => undefined); }
+  }
+
+  private async wholeFileTailAsync(file: string, n: number, parse: (l: string) => unknown): Promise<unknown[]> {
+    const lines = (await fsPromises.readFile(file, 'utf8')).trim().split('\n').filter(Boolean);
+    return lines.slice(-n).map(parse);
   }
 
   private listMessages(dir: string): HiveMessage[] {
@@ -6454,11 +7364,12 @@ export class HiveManager {
     }
   }
   /** Async equivalent for the renderer's integrity poll; see integrityIssuesAsync(). */
-  private async readAuthoritativeJsonAsync<T>(p: string, onMissing: () => T): Promise<T> {
+  private async readAuthoritativeJsonAsync<T>(p: string, onMissing: () => T, admitted = false): Promise<T> {
     let raw: string;
     try {
-      raw = await fsPromises.readFile(p, 'utf8');
+      raw = await this.countedRead(p, async () => await readFileTracked(p, 'utf8'), admitted);
     } catch (error) {
+      if (error instanceof HiveDisposedError) throw error;
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         this.quarantinedJsonFingerprints.delete(p);
         this.authorityIssues.delete(p);
@@ -6551,33 +7462,118 @@ export class HiveManager {
    * remain uncached. The disk work runs in libuv instead of Electron main.
    */
   private async readAuthoritativeJsonCachedAsync<T>(p: string, onMissing: () => T): Promise<T> {
-    const now = this.authorityNow();
-    // This method yields for stat/read. Capture the generation before either yield so an
-    // intervening write, guard, watcher, or fallback invalidation cannot revive old bytes.
-    let generation = this.authorityGeneration.get(p) ?? 0;
-    const cached = this.authorityCache.get(p);
-    const st = await fsPromises.stat(p).catch(() => null);
-    if (st && cached && cached.key === statKey(st) && (this.authorityGeneration.get(p) ?? 0) === generation) {
-      cached.checkedAt = now;
-      return cached.value as T;
-    }
-    generation = this.invalidateAuthorityCache(p);
-    const value = await this.readAuthoritativeJsonAsync<T>(p, onMissing);
-    if (!st) return value;
-    const frozen = authorityDeepFreeze(value);
-    if ((this.authorityGeneration.get(p) ?? 0) !== generation) return frozen;
-    this.authorityCache.set(p, { key: provenStatKey(st, this.authorityWall()), value: frozen, checkedAt: now });
-    this.ensureAuthorityFallback();
-    this.watchAuthority(p);
-    return frozen;
+    return this.countedRead(p, async () => {
+      const now = this.authorityNow();
+      // This method yields for stat/read. Capture the generation before either yield so an
+      // intervening write, guard, watcher, or fallback invalidation cannot revive old bytes.
+      let generation = this.authorityGeneration.get(p) ?? 0;
+      const cached = this.authorityCache.get(p);
+      const st = await this.countedRead(p, () => fsPromises.stat(p), true).catch(() => null);
+      if (st && cached && cached.key === statKey(st) && (this.authorityGeneration.get(p) ?? 0) === generation) {
+        cached.checkedAt = now;
+        return cached.value as T;
+      }
+      generation = this.invalidateAuthorityCache(p);
+      const value = await this.readAuthoritativeJsonAsync<T>(p, onMissing, true);
+      if (!st) return value;
+      const frozen = authorityDeepFreeze(value);
+      if ((this.authorityGeneration.get(p) ?? 0) !== generation) return frozen;
+      this.authorityCache.set(p, { key: provenStatKey(st, this.authorityWall()), value: frozen, checkedAt: now });
+      this.ensureAuthorityFallback();
+      this.watchAuthority(p);
+      return frozen;
+    });
+  }
+  /**
+   * LAG-SYNC-IO-107: read `p` into the cache with no synchronous fs. A watch event and the
+   * missed-watch fallback used to mark the entry dirty (or drop it), which made the NEXT reader,
+   * on the main thread, pay a statSync and a readFileSync of the whole file (tasks.json: 529 ms
+   * under disk load on 1.1.106). They now call this instead, and the reader keeps being served
+   * the entry it had until the new value is installed, for at most AUTHORITY_REVALIDATE_MS after
+   * that entry's last check: the bound an outside write always had. A missing, corrupt or
+   * unreadable file drops the entry, so the synchronous reader handles it exactly as before
+   * (defaults, quarantine and notice, throw). Any invalidation during an await discards the pass.
+   *
+   * `wantContent` (the ledger guard): return the bytes too. 'unchanged' = the file still has the
+   * proven key of the cached value (and, for the guard, of the bytes it last handled: `known`).
+   */
+  private async loadAuthorityAsync(p: string, wantContent: boolean, known: string | null): Promise<TaskLedgerRead | 'unchanged' | null> {
+    return this.countedRead(p, async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const generation = this.authorityGeneration.get(p) ?? 0;
+        const overtaken = (): boolean => (this.authorityGeneration.get(p) ?? 0) !== generation;
+        // The key is taken BEFORE the read: a change between the two re-reads at the next revalidate.
+        const st = await this.countedRead(p, () => fsPromises.stat(p), true).catch(() => null);
+        if (overtaken()) continue;
+        if (!st) { this.invalidateAuthorityCache(p); return null; }
+        const key = statKey(st);
+        const entry = this.authorityCache.get(p);
+        if (entry && entry.key === key) {
+          entry.checkedAt = this.authorityNow();
+          if (!wantContent || known === key) return 'unchanged';
+        }
+        let raw: string;
+        try {
+          raw = await this.countedRead(p, async () => await readFileTracked(p, 'utf8'), true);
+        } catch {
+          if (overtaken()) continue;
+          this.invalidateAuthorityCache(p);
+          return null;
+        }
+        if (overtaken()) continue;
+        let parsed: unknown;
+        try { parsed = JSON.parse(raw); } catch { this.invalidateAuthorityCache(p); return null; }
+        this.quarantinedJsonFingerprints.delete(p);
+        this.authorityIssues.delete(p);
+        const frozen = authorityDeepFreeze(parsed);
+        const proven = provenStatKey(st, this.authorityWall());
+        // Advance the epoch with the install: an async read that started before it holds older bytes.
+        this.authorityGeneration.set(p, generation + 1);
+        this.authorityCache.set(p, { key: proven, value: frozen, checkedAt: this.authorityNow() });
+        this.ensureAuthorityFallback();
+        this.watchAuthority(p);
+        return { content: raw, parsed: frozen, key: proven, primed: true };
+      }
+      return null;
+    });
+  }
+  private readonly authorityRefreshes = new Map<string, Promise<void>>();
+  private readonly authorityRefreshAgain = new Set<string>();
+  /** Refresh `p` off the main thread: one flight per file, and a request during it runs one more.
+   *  tasks.json goes through the ledger guard while it runs, so the guard sees the same bytes
+   *  and announces the change to its listeners. */
+  private refreshAuthority(p: string): Promise<void> {
+    const root = this.root();
+    if (root && p === join(root, 'tasks.json') && this.ledgerGuard.running()) return this.ledgerGuard.checkSoon();
+    const flying = this.authorityRefreshes.get(p);
+    if (flying) { this.authorityRefreshAgain.add(p); return flying; }
+    const run: Promise<void> = (async () => {
+      do {
+        this.authorityRefreshAgain.delete(p);
+        await this.loadAuthorityAsync(p, false, null);
+      } while (this.authorityRefreshAgain.has(p));
+    })().catch(() => { /* the next event or the fallback refreshes again */ }).finally(() => {
+      if (this.authorityRefreshes.get(p) === run) this.authorityRefreshes.delete(p);
+    });
+    this.authorityRefreshes.set(p, run);
+    return run;
   }
   private watchAuthority(p: string): void {
+    // HIVE-DISPOSE-INFLIGHT-REARM: a read already open at dispose() finishes after it; its install
+    // must not put back the watcher dispose() closed. Nothing is armed until reopen().
+    if (this.readsRefused) return;
     const dir = dirname(p);
     if (this.authorityWatchers.has(dir)) return;
     try {
       const w = watchDirectorySafely(dir, (_event, name) => {
         const full = name ? join(dir, String(name)) : null;
-        for (const file of this.authorityCache.keys()) if (dirname(file) === dir && (!full || full === file)) this.invalidateAuthorityCache(file, true);
+        for (const file of this.authorityCache.keys()) {
+          if (dirname(file) !== dir || (full && full !== file)) continue;
+          // LAG-SYNC-IO-107: new epoch (a read already in flight may hold the old bytes), then
+          // an async refresh. The entry is kept, not marked dirty: see loadAuthorityAsync.
+          this.authorityGeneration.set(file, (this.authorityGeneration.get(file) ?? 0) + 1);
+          void this.refreshAuthority(file);
+        }
       }, () => { if (this.authorityWatchers.get(dir) === w) this.authorityWatchers.delete(dir); });
       this.authorityWatchers.set(dir, w);
     } catch { /* the stat revalidate is the authority */ }
@@ -6594,20 +7590,28 @@ export class HiveManager {
     this.authorityWatchers.clear();
   }
 
-  /** Missed fs.watch events invalidate these tiny authority caches off-main-thread. */
+  /** LAG-SYNC-IO-107: the fallback's period. Shorter than AUTHORITY_REVALIDATE_MS, so an entry's
+   *  last check is renewed (async stat) before a synchronous reader finds it expired and stats
+   *  the file itself on the main thread. */
+  static readonly AUTHORITY_FALLBACK_MS = 2_000;
+  /** Missed fs.watch events refresh these tiny authority caches off-main-thread. */
   private ensureAuthorityFallback(): void {
+    // HIVE-DISPOSE-INFLIGHT-REARM: as watchAuthority: dispose() cleared this timer, and it stays off.
+    if (this.readsRefused) return;
     if (this.authorityFallbackTimer) return;
-    this.authorityFallbackTimer = setInterval(() => { void this.revalidateAuthoritiesAsync(); }, HiveManager.AUTHORITY_REVALIDATE_MS);
+    this.authorityFallbackTimer = setInterval(() => { void this.revalidateAuthoritiesAsync(); }, HiveManager.AUTHORITY_FALLBACK_MS);
     this.authorityFallbackTimer.unref?.();
   }
   private async revalidateAuthoritiesAsync(): Promise<void> {
-    if (this.authorityFallbackRunning || this.authorityTestClock || !this.authorityCache.size) return;
+    if (this.readsRefused || this.authorityFallbackRunning || this.authorityTestClock || !this.authorityCache.size) return;
     this.authorityFallbackRunning = true;
     try {
       await Promise.all([...this.authorityCache].map(async ([file, entry]) => {
-        const st = await fsPromises.stat(file).catch(() => null);
+        const st = await this.countedRead(file, () => fsPromises.stat(file)).catch(() => null);
         if (this.authorityCache.get(file) !== entry) return;
-        if (!st || entry.key === null || entry.key !== statKey(st)) this.invalidateAuthorityCache(file);
+        if (!st) this.invalidateAuthorityCache(file);
+        // LAG-SYNC-IO-107: changed or unproven: re-read here, not in the next reader on main.
+        else if (entry.key === null || entry.key !== statKey(st)) await this.refreshAuthority(file);
         else entry.checkedAt = this.authorityNow();
       }));
     } finally { this.authorityFallbackRunning = false; }
@@ -6719,6 +7723,7 @@ const FLOOR_COMMANDS_MD = [
   '- `heavy status` — who holds the heavy slot, who waits, who has it reserved, and your own standing. `heavy release [--to <agent>]` — give up your reservation and queue place (to that agent first), or the slot you hold once no process of its job runs. `heavy next <agent>` — the next freed slot goes to that agent (a holder, a reserved agent or god may say so). A held slot frees when its job ends.',
   '- `tasks-all` — every card, hot tasks.json plus tasks-archive/ (old done cards move there). `tasks-revive <CARD-ID>` brings one back; `tasks-unsplit --yes` only with Guppy closed.',
   '- god only: `term read <agent> [--rows N]` (its live screen), `term type <agent>` / `term send <agent>` (text on stdin or `--file`, never in arguments; send presses Enter once the echo settles; `--raw` lets a lone `?` or a leading `!` or `/` through), `term keys <agent> <key>...` (`enter esc tab shift-tab backspace space ctrl-c ctrl-u up down y n 0-9` and more), `term hold on [reason]` / `term hold off` (the floor hold), `term rule <agent> send-again|already-handled --id <requestId>` (rules on a held-interfered latch, which `term read` shows, as the Human\'s message box does; it types nothing). After a timeout, `term read` before you repeat a type or send.',
+  '- god only: `claims rekey --floor <hive folder>` — rekey this floor\'s claim ledgers after the claim ledger key was lost or moved away (the key-missing alert names the command with the folder filled in). It only ASKS: Guppy shows the Human a dialog in its window, and the rekey runs on the Human\'s yes alone (5 minutes to answer; no answer, Cancel or a closed dialog writes nothing). It prints one line per ledger: `rekeyed: <agent>` or `refused: <agent> (why)`; a refused ledger stays read-only. A floor is rekeyed from its own Guppy window, never from another floor\'s. Never run it unasked or to clear an alert you have not read. `claims bootstrap [--status]` — the one-time legacy memory import.',
   '',
   '## FLEET SETTINGS (god)',
   '',
@@ -6970,6 +7975,12 @@ Your \`memory.md\` is indexed automatically, so the durable facts you write ther
 become searchable by every agent. There is no \`mine\` step. When your start-up instructions
 say the claim ledger is on for you, record facts with \`memory note\` instead (full syntax in
 \`COMMANDS.md\`, under Floor commands).
+
+If the claim ledger key is lost, every claim ledger of the floor goes read-only and \`memory note\`
+is refused. Nothing repairs that automatically, and no agent can: the fix is a rekey that only the
+Human can approve. Tell god. God runs \`claims rekey --floor <hive folder>\` (\`COMMANDS.md\`, under
+Floor commands) and the Human confirms it in the Guppy window. Do not work around a read-only
+ledger by writing facts into \`memory.md\`.
 
 ## The heavy slot
 The machine runs one heavy job at a time (installs, builds, full suites, benches). A command

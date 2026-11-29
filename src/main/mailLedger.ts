@@ -27,8 +27,10 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { HUMAN_RELAY_RE } from '../shared/mailWakeClass';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync } from 'node:fs';
+import { mkdir as mkdirAsync, readFile as readFileAsync, readdir as readdirAsync, stat as statAsync } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { atomicWriteJson, renameWithRetry } from './atomicJson';
+import { fileWriteBehindOn, noteSyncWrite, overtakenText, writeFileBehind, writeInFlight } from './writeBehind';
 import { codexPopupAdvice, popupInReason } from '../shared/codexScreen';
 
 // ————————————————————————————————————————————————————————————————— ids (§4.1)
@@ -259,6 +261,305 @@ export function emptyLedger(agentId: string): MailLedgerDoc {
   return { version: MAIL_LEDGER_VERSION, agentId, nextSeq: 1, lastActivityAt: null, lastActedAt: null, entries: {} };
 }
 
+/** LAG-ROUTE-WRITES-108: each entry's text in the ledger file, indented as it sits under "entries".
+ *  An entry is never changed in place (a transition puts a new object), so its text is kept with it. */
+const entryText = new WeakMap<object, string>();
+
+/**
+ * LAG-ROUTE-WRITES-108: `JSON.stringify(doc, null, 2)` byte for byte, as pieces of about `size` chars,
+ * made one at a time as they are asked for. The write-behind save writes them one per turn, so a 3.5 MB
+ * ledger never holds the main thread for a whole stringify and encode. An entry's text is made once and
+ * reused by every later save. `doc` must not change while the pieces are read: a published ledger never
+ * does (every transition builds a new document).
+ */
+export function* ledgerTextChunks(doc: MailLedgerDoc, size = 64 * 1024): Generator<string, void, undefined> {
+  const entries = doc.entries as unknown;
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries) || typeof (entries as { toJSON?: unknown }).toJSON === 'function' || typeof (doc as { toJSON?: unknown }).toJSON === 'function') {
+    yield JSON.stringify(doc, null, 2);
+    return;
+  }
+  let buf = '';
+  let firstKey = true;
+  for (const key of Object.keys(doc)) {
+    const value = (doc as unknown as Record<string, unknown>)[key];
+    if (key !== 'entries') {
+      const s = JSON.stringify(value, null, 2) as string | undefined;
+      if (s === undefined) continue;
+      buf += `${firstKey ? '{\n  ' : ',\n  '}${JSON.stringify(key)}: ${s.replace(/\n/g, '\n  ')}`;
+      firstKey = false;
+      continue;
+    }
+    buf += `${firstKey ? '{\n  ' : ',\n  '}"entries": `;
+    firstKey = false;
+    let firstEntry = true;
+    const map = entries as Record<string, unknown>;
+    for (const id of Object.keys(map)) {
+      const e = map[id];
+      let s: string | undefined = e !== null && typeof e === 'object' ? entryText.get(e) : undefined;
+      if (s === undefined) {
+        s = JSON.stringify(e, null, 2) as string | undefined;
+        if (s === undefined) continue;
+        s = s.replace(/\n/g, '\n    ');
+        if (e !== null && typeof e === 'object') entryText.set(e, s);
+      }
+      buf += `${firstEntry ? '{\n    ' : ',\n    '}${JSON.stringify(id)}: ${s}`;
+      firstEntry = false;
+      if (buf.length >= size) { yield buf; buf = ''; }
+    }
+    buf += firstEntry ? '{}' : '\n  }';
+  }
+  buf += firstKey ? '{}' : '\n}';
+  yield buf;
+}
+
+// ————————————————————————————————————————————————————————————————— query index
+
+/**
+ * LAG-LEDGER-SCANS-108: what two queries would otherwise rebuild with a scan of every entry. The
+ * router's classifyIncoming looked up sender_id aliases for each incoming message, and every fleet
+ * write sorted the backlog.
+ *
+ * It is keyed by the `entries` object, which is never changed once a transition has returned it.
+ * Every write in this file goes through `Draft.put` / `Draft.remove` or `putInPlace` (a source pin
+ * checks this), and each of them drops the index of the object it writes. A transition derives the
+ * next index from the previous one in O(changed) (`deriveIndex`), so the router's
+ * classify-then-deliver loop never rescans. A ledger with no index builds it on its first query.
+ */
+interface LedgerIndex {
+  /** sender_id -> ids of the entries that carry it, in key order (the order `Object.values` gives).
+   *  Versions whose senders did not change share the map. null = not built yet. */
+  bySender: Map<string, readonly string[]> | null;
+  /** backlogEntries' result for this version. */
+  backlog: readonly MailEntry[] | null;
+  /** An earlier version's backlog, plus every id that may have changed since. Each id outside
+   *  `backlogDirty` has the same entry object in both versions. `backlogDirty` may be shared and grow
+   *  after this version is made; extra ids only cost a lookup. */
+  backlogBase: readonly MailEntry[] | null;
+  backlogDirty: Set<string> | null;
+}
+
+// ————————————————————————————————————————————————————————————————— entries store
+
+/**
+ * LAG-LEDGER-DRAFT-COPY-108: the entries of a ledger version, shared between versions.
+ *
+ * A transition used to copy `{...prev.entries}` before writing, O(ledger) per change: about 1.1 ms
+ * on main at 4,200 entries for each delivery. Now a version is an older entries object (`base`)
+ * plus the writes made since (`log`, a list of id/value pairs, append-only and shared by the
+ * versions that follow one another). A point lookup is O(1). The plain `entries` object is built
+ * only when someone asks for `doc.entries` (a full scan, the file writer), once per version, and
+ * the next version starts from it. Published versions are still never written (replace-not-mutate):
+ * a version reads only the first `len` writes of the log, and a later write goes after them.
+ */
+interface EntryLog {
+  ids: string[];
+  /** undefined = removed. */
+  vals: (MailEntry | undefined)[];
+  /** id -> the positions in the log that write it, ascending. */
+  at: Map<string, number[]>;
+}
+interface EntryStore {
+  base: Record<string, MailEntry>;
+  log: EntryLog | null;
+  len: number;
+  /** The plain entries object of this version, once built (then `base` is it and `log` is null). */
+  mat: Record<string, MailEntry> | null;
+}
+/** A version whose log is this long is built into a plain object before the next write, which
+ *  bounds the log and its lookups. The cost is O(ledger) per this many writes. */
+const ENTRY_LOG_MAX = 4096;
+/** Docs made by a transition: their entries store (their `entries` is a getter over it). */
+const docStores = new WeakMap<object, EntryStore>();
+/** Docs read from disk or made by hand: their store, for as long as `entries` is that object. */
+const plainStores = new WeakMap<object, EntryStore>();
+/** For tests: how often a plain entries object was built from a store. */
+export const entryStoreStats = { built: 0 };
+
+function storeOf(doc: MailLedgerDoc): EntryStore {
+  const own = docStores.get(doc);
+  if (own) return own;
+  const entries = doc.entries;
+  let s = plainStores.get(doc);
+  if (!s || s.mat !== entries) { s = { base: entries, log: null, len: 0, mat: entries }; plainStores.set(doc, s); }
+  return s;
+}
+
+function storeGet(s: EntryStore, id: string): MailEntry | undefined {
+  if (s.log) {
+    const ps = s.log.at.get(id);
+    if (ps) {
+      for (let i = ps.length - 1; i >= 0; i--) if (ps[i] < s.len) return s.log.vals[ps[i]];
+    }
+  }
+  return hasOwn(s.base, id) ? s.base[id] : undefined;
+}
+
+/** The plain entries object of this version (built once; O(ledger)). */
+function storeEntries(s: EntryStore): Record<string, MailEntry> {
+  if (s.mat) return s.mat;
+  const o: Record<string, MailEntry> = { ...s.base };
+  const log = s.log!;
+  for (let i = 0; i < s.len; i++) {
+    const v = log.vals[i];
+    if (v === undefined) delete o[log.ids[i]];
+    else o[log.ids[i]] = v;
+  }
+  entryStoreStats.built++;
+  s.mat = o; s.base = o; s.log = null; s.len = 0;
+  return o;
+}
+
+/** A new, empty-of-writes store over `prev`'s entries, for a version under construction. */
+function storeAfter(prev: EntryStore): EntryStore {
+  if (prev.log && prev.len >= ENTRY_LOG_MAX) storeEntries(prev);
+  // The log is shared; if another version was made from `prev` already, the first write copies it.
+  return { base: prev.base, log: prev.log, len: prev.len, mat: null };
+}
+
+function copyLog(from: EntryLog, len: number): EntryLog {
+  const log: EntryLog = { ids: from.ids.slice(0, len), vals: from.vals.slice(0, len), at: new Map() };
+  for (let i = 0; i < len; i++) {
+    const ps = log.at.get(log.ids[i]);
+    if (ps) ps.push(i); else log.at.set(log.ids[i], [i]);
+  }
+  return log;
+}
+
+/** Write into a store no published version reads past `len` of (a version under construction). */
+function storeSet(s: EntryStore, id: string, v: MailEntry | undefined): void {
+  if (s.mat) {
+    if (v === undefined) delete s.mat[id]; else s.mat[id] = v;
+    return;
+  }
+  let log = s.log;
+  if (!log) { log = s.log = { ids: [], vals: [], at: new Map() }; }
+  // Writes past `len` belong to another version made from the same one: copy the part this one reads.
+  else if (log.ids.length !== s.len) s.log = log = copyLog(log, s.len);
+  const i = log.ids.length;
+  log.ids.push(id); log.vals.push(v);
+  const ps = log.at.get(id);
+  if (ps) ps.push(i); else log.at.set(id, [i]);
+  s.len = i + 1;
+}
+
+/** A doc whose `entries` is the store's (built on first read). The fields keep `prev`'s order. */
+function docOverStore(prev: MailLedgerDoc, s: EntryStore): MailLedgerDoc {
+  const doc = {} as MailLedgerDoc;
+  const keys = Object.keys(prev);
+  if (!keys.includes('entries')) keys.push('entries');
+  for (const k of keys) {
+    if (k === 'entries') {
+      Object.defineProperty(doc, 'entries', {
+        enumerable: true,
+        configurable: true,
+        get: () => storeEntries(s),
+        set(v: Record<string, MailEntry>) {
+          docStores.delete(doc);
+          Object.defineProperty(doc, 'entries', { value: v, enumerable: true, configurable: true, writable: true });
+        }
+      });
+    } else {
+      (doc as unknown as Record<string, unknown>)[k] = (prev as unknown as Record<string, unknown>)[k];
+    }
+  }
+  docStores.set(doc, s);
+  return doc;
+}
+
+/** For tests: a version's store, read only. */
+export function __entryStoreForTest(doc: MailLedgerDoc): { readonly base: object; readonly logLength: number; readonly len: number; readonly built: boolean } {
+  const s = storeOf(doc);
+  return { base: s.base, logLength: s.log ? s.log.ids.length : 0, len: s.len, built: s.mat !== null };
+}
+
+/** One entry of a ledger version, without building its entries object. */
+export function entryOf(doc: MailLedgerDoc, id: string): MailEntry | undefined {
+  return storeGet(storeOf(doc), id);
+}
+
+const ledgerIndexes = new WeakMap<object, LedgerIndex>();
+/** For tests: how often each index was built by a full scan of the entries. */
+export const ledgerIndexStats = { senderBuilds: 0, backlogBuilds: 0 };
+/** An array-index key ("0", "17") is ordered before every other key in an object, so a new one
+ *  does not go last in key order. Mail ids never look like that; if one does, the sender map is rebuilt. */
+const ARRAY_INDEX_KEY_RE = /^(?:0|[1-9]\d*)$/;
+const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
+
+function indexOf(store: EntryStore): LedgerIndex {
+  let ix = ledgerIndexes.get(store);
+  if (!ix) { ix = { bySender: null, backlog: null, backlogBase: null, backlogDirty: null }; ledgerIndexes.set(store, ix); }
+  return ix;
+}
+
+/** Called before a store is written in place. */
+function dropIndex(store: EntryStore): void {
+  ledgerIndexes.delete(store);
+}
+
+/** Write one entry into a document under construction (migration / rebuild), which no transition owns. */
+function putInPlace(doc: MailLedgerDoc, entry: MailEntry): void {
+  const s = storeOf(doc);
+  dropIndex(s);
+  storeSet(s, entry.id, entry);
+}
+
+/** A transition made `next` from `prev` and changed exactly `changed`: carry the index over. */
+function deriveIndex(prev: EntryStore, next: EntryStore, changed: readonly string[]): void {
+  const p = ledgerIndexes.get(prev);
+  if (!p) return;
+  const n: LedgerIndex = { bySender: null, backlog: null, backlogBase: null, backlogDirty: null };
+  if (p.bySender) {
+    let map: Map<string, readonly string[]> | null = p.bySender;
+    let copied = false;
+    for (const id of changed) {
+      const was = storeGet(prev, id);
+      const now = storeGet(next, id);
+      const a = was?.senderId;
+      const b = now?.senderId;
+      if (a === b) continue;
+      // A kept key whose sender_id changes keeps its place in key order, which an append cannot
+      // express; so would an array-index id (an all-digit id: these do occur). Rebuild on the next query.
+      if ((was && now) || ARRAY_INDEX_KEY_RE.test(id)) { map = null; break; }
+      if (!copied) { map = new Map(map); copied = true; }
+      if (a !== undefined) {
+        const rest = (map.get(a) ?? []).filter((x) => x !== id);
+        if (rest.length) map.set(a, rest); else map.delete(a);
+      }
+      if (b !== undefined) map.set(b, [...(map.get(b) ?? []), id]);
+    }
+    n.bySender = map;
+  }
+  const base = p.backlog ?? p.backlogBase;
+  if (base) {
+    const dirty = p.backlog ? new Set<string>() : p.backlogDirty!;
+    for (const id of changed) dirty.add(id);
+    if (dirty.size <= 256 + (base.length >> 2)) { n.backlogBase = base; n.backlogDirty = dirty; }
+  }
+  ledgerIndexes.set(next, n);
+}
+
+/** The entries whose sender_id is `ref`, in key order (`Object.values(..).filter(senderId === ref)`). */
+function senderEntries(doc: MailLedgerDoc, ref: string): MailEntry[] {
+  const s = storeOf(doc);
+  const ix = indexOf(s);
+  if (!ix.bySender) {
+    const map = new Map<string, string[]>();
+    for (const e of Object.values(doc.entries)) {
+      if (e.senderId === undefined) continue;
+      const l = map.get(e.senderId);
+      if (l) l.push(e.id); else map.set(e.senderId, [e.id]);
+    }
+    ix.bySender = map;
+    ledgerIndexStats.senderBuilds++;
+  }
+  const out: MailEntry[] = [];
+  for (const id of ix.bySender.get(ref) ?? []) {
+    const e = storeGet(s, id);
+    if (e && e.senderId === ref) out.push(e);
+  }
+  return out;
+}
+
 // ————————————————————————————————————————————————————————————————— pure transitions
 
 class Draft {
@@ -267,12 +568,32 @@ class Draft {
   readonly logs: Record<string, unknown>[] = [];
   readonly events: MailEvent[] = [];
   readonly archive: string[] = [];
+  private readonly prevStore: EntryStore;
+  private readonly store: EntryStore;
   constructor(prev: MailLedgerDoc, readonly now: number) {
-    this.doc = { ...prev, entries: { ...prev.entries } };
+    // LAG-LEDGER-DRAFT-COPY-108: no copy of the entries; the new version shares prev's.
+    this.prevStore = storeOf(prev);
+    this.store = storeAfter(this.prevStore);
+    this.doc = docOverStore(prev, this.store);
+  }
+  /** An entry of the version under construction. */
+  get(id: string): MailEntry | undefined {
+    return storeGet(this.store, id);
   }
   put(entry: MailEntry): void {
-    this.doc.entries[entry.id] = entry;
+    dropIndex(this.store);
+    storeSet(this.store, entry.id, entry);
     if (!this.changed.includes(entry.id)) this.changed.push(entry.id);
+  }
+  /**
+   * No transition removes a key and puts it back in the same draft (the only caller is prune).
+   * step() relies on that: deriveIndex keeps the key order of the previous version, and a key
+   * removed and re-put would move to the end. A later transition that re-adds a key is fine.
+   */
+  remove(id: string): void {
+    dropIndex(this.store);
+    storeSet(this.store, id, undefined);
+    if (!this.changed.includes(id)) this.changed.push(id);
   }
   event(entry: MailEntry, stage: MailEvent['stage'], harness: boolean, reason?: string): void {
     this.events.push({ agentId: this.doc.agentId, id: entry.id, stage, state: entry.state, at: this.now, harness, ...(reason ? { reason } : {}), entry });
@@ -282,6 +603,7 @@ class Draft {
     this.logs.push({ agentId: this.doc.agentId, ...row });
   }
   step(): MailStep {
+    deriveIndex(this.prevStore, this.store, this.changed);
     return { doc: this.doc, changed: this.changed, logs: this.logs, events: this.events, archive: this.archive };
   }
 }
@@ -354,7 +676,7 @@ export function owesWork(e: MailEntry): boolean {
  * `opts.harness` marks a recovery/migration import (no activity, no per-message row).
  */
 export function applyDelivered(doc: MailLedgerDoc, msg: MailMessageLike, now: number, opts: { legacy?: boolean; harness?: boolean; reason?: string } = {}): MailStep {
-  if (doc.entries[msg.id]) return unchanged(doc);
+  if (entryOf(doc, msg.id)) return unchanged(doc);
   const d = new Draft(doc, now);
   const entry = entryFromMessage(msg, doc.nextSeq, now, 'inbox', opts.legacy === true);
   d.doc.nextSeq = doc.nextSeq + 1;
@@ -376,7 +698,7 @@ export function applyDelivered(doc: MailLedgerDoc, msg: MailMessageLike, now: nu
  * is in the typed text. Recorded as acted `via:"work-order"`; never in the backlog; no file.
  */
 export function applyWorkOrder(doc: MailLedgerDoc, msg: MailMessageLike, now: number, opts: { restored?: boolean } = {}): MailStep {
-  if (doc.entries[msg.id]) return unchanged(doc);
+  if (entryOf(doc, msg.id)) return unchanged(doc);
   const d = new Draft(doc, now);
   const base = entryFromMessage(msg, doc.nextSeq, now, 'work-order', false);
   // Q14: confirmed after a restart, the body is unknown: no hash (it can never match a duplicate).
@@ -401,7 +723,7 @@ export function applyWorkOrder(doc: MailLedgerDoc, msg: MailMessageLike, now: nu
  * `stage:"acted"` row with `reason:"work-order-leftover"`.
  */
 export function applyWorkOrderLeftover(doc: MailLedgerDoc, msg: MailMessageLike, now: number): MailStep {
-  const e = doc.entries[msg.id];
+  const e = entryOf(doc, msg.id);
   if (e?.state === 'acted') return unchanged(doc);
   const d = new Draft(doc, now);
   let entry: MailEntry;
@@ -430,7 +752,7 @@ export function applyWorkOrderLeftover(doc: MailLedgerDoc, msg: MailMessageLike,
 export function applyClaimSurfacing(doc: MailLedgerDoc, ids: Iterable<string>, epoch: string, hookKind: string, now: number): MailStep {
   const d = new Draft(doc, now);
   for (const id of ids) {
-    const e = d.doc.entries[id];
+    const e = d.get(id)!;
     if (!e || e.state !== 'delivered') continue;
     const next: MailEntry = { ...e, state: 'surfacing', epoch, hookKind, surfacingAt: now, surfaceCount: e.surfaceCount + 1, updatedAt: now };
     d.put(next);
@@ -445,14 +767,14 @@ export function applyConfirmSurfaced(doc: MailLedgerDoc, ids: Iterable<string>, 
   const d = new Draft(doc, now);
   const done: string[] = [];
   for (const id of ids) {
-    const e = d.doc.entries[id];
+    const e = d.get(id)!;
     if (!e || e.state !== 'surfacing' || e.epoch !== epoch) continue;
     const next: MailEntry = { ...e, state: 'surfaced', surfacedAt: now, confirmMethod: method, unconfirmedSurfacings: 0, redelivered: false, updatedAt: now };
     d.put(next);
     d.event(next, 'surfaced', false, method);
     done.push(id);
   }
-  if (done.length) d.row({ kind: 'mail', stage: 'surfaced', ids: done, epoch, method, hookKind: d.doc.entries[done[0]].hookKind ?? null });
+  if (done.length) d.row({ kind: 'mail', stage: 'surfaced', ids: done, epoch, method, hookKind: d.get(done[0])!.hookKind ?? null });
   return d.step();
 }
 
@@ -464,7 +786,7 @@ export function applyMarkActed(doc: MailLedgerDoc, ids: Iterable<string>, epoch:
   const d = new Draft(doc, now);
   const done: string[] = [];
   for (const id of ids) {
-    const e = d.doc.entries[id];
+    const e = d.get(id)!;
     if (!e || e.state !== 'surfaced' || e.epoch !== epoch || e.setAsideAt) continue;
     const next: MailEntry = { ...e, state: 'acted', actedAt: now, updatedAt: now };
     d.put(next);
@@ -488,7 +810,7 @@ export function applyMarkActed(doc: MailLedgerDoc, ids: Iterable<string>, epoch:
 export function applyReinject(doc: MailLedgerDoc, ids: Iterable<string>, epoch: string, hookKind: string, now: number): MailStep {
   const d = new Draft(doc, now);
   for (const id of ids) {
-    const e = d.doc.entries[id];
+    const e = d.get(id)!;
     if (!e || e.epoch !== epoch || (e.state !== 'surfaced' && e.state !== 'surfacing')) continue;
     const next: MailEntry = { ...e, state: 'surfacing', hookKind, surfacingAt: now, surfaceCount: e.surfaceCount + 1, updatedAt: now };
     d.put(next);
@@ -521,7 +843,7 @@ export function applyLegacyActed(doc: MailLedgerDoc, ids: Iterable<string>, mode
   const d = new Draft(doc, now);
   const done: string[] = [];
   for (const id of ids) {
-    const e = d.doc.entries[id];
+    const e = d.get(id)!;
     if (!e || e.state !== 'delivered' || e.via !== 'inbox' || done.includes(id) || e.setAsideAt) continue;
     const next: MailEntry = { ...e, state: 'acted', actedAt: now, updatedAt: now, epoch: null, hookKind: null, surfacingAt: null };
     d.put(next);
@@ -546,7 +868,7 @@ export function applyLegacyActed(doc: MailLedgerDoc, ids: Iterable<string>, mode
  * act:"request") stays on the open lists, flagged missing.
  */
 export function applyBodyMissing(doc: MailLedgerDoc, id: string, why: string, now: number): MailStep {
-  const e = doc.entries[id];
+  const e = entryOf(doc, id);
   if (!e || e.via !== 'inbox' || e.state !== 'delivered' || e.setAsideAt) return unchanged(doc);
   const d = new Draft(doc, now);
   const next: MailEntry = {
@@ -574,7 +896,7 @@ export const MAIL_MISSING_UNPARSEABLE = 'unparseable';
  * caused: not activity. The count itself writes no row.
  */
 export function applyParseFailed(doc: MailLedgerDoc, id: string, sig: string, now: number): MailStep {
-  const e = doc.entries[id];
+  const e = entryOf(doc, id);
   if (!e || e.via !== 'inbox' || e.state !== 'delivered' || e.setAsideAt) return unchanged(doc);
   const fresh = e.parseFailSig !== sig || !e.parseFails || e.parseFailSince == null;
   const fails = fresh ? 1 : (e.parseFails ?? 0) + 1;
@@ -599,7 +921,7 @@ export function applyParseFailed(doc: MailLedgerDoc, id: string, sig: string, no
  *  (row `reason:"reappeared"`), so it is surfaced like any delivered message. Harness-caused: not
  *  activity. */
 export function applyReappeared(doc: MailLedgerDoc, id: string, now: number): MailStep {
-  const e = doc.entries[id];
+  const e = entryOf(doc, id);
   if (!e || e.state !== 'acted' || !e.missingAt) return unchanged(doc);
   const d = new Draft(doc, now);
   const next: MailEntry = { ...e, state: 'delivered', actedAt: null, missingAt: null, missingReason: null, parseFails: 0, parseFailSince: null, parseFailSig: null, updatedAt: now };
@@ -657,14 +979,14 @@ export function applyCloseEpoch(doc: MailLedgerDoc, epoch: string, outcome: Epoc
   d.archive.push(...acted.archive);
   const late = new Set(opts.late ?? []);
   const tentative = open.filter((e) => e.state === 'surfacing');
-  backEdge(d, tentative.filter((e) => !late.has(e.id)).map((e) => d.doc.entries[e.id]), 'unconfirmed', true, 'mail-surface-unconfirmed', epoch);
+  backEdge(d, tentative.filter((e) => !late.has(e.id)).map((e) => d.get(e.id)!), 'unconfirmed', true, 'mail-surface-unconfirmed', epoch);
   // Q8: one `mail-surface-late` row per distinct (transport, elapsed ms), so each row names both.
   const groups = new Map<string, { detail: MailLateDetail | null; entries: MailEntry[] }>();
   for (const e of tentative.filter((x) => late.has(x.id))) {
     const detail = opts.lateDetail?.[e.id] ?? null;
     const key = detail ? `${detail.transport}|${detail.latencyMs}` : '-';
     const g = groups.get(key) ?? { detail, entries: [] };
-    g.entries.push(d.doc.entries[e.id]);
+    g.entries.push(d.get(e.id)!);
     groups.set(key, g);
   }
   for (const g of groups.values()) {
@@ -682,10 +1004,10 @@ export function applyCloseEpoch(doc: MailLedgerDoc, epoch: string, outcome: Epoc
  * not changed. Idempotent.
  */
 export function applyReplied(doc: MailLedgerDoc, ref: string, replyId: string, now: number, replyTo?: string | null, replyAct?: string | null): MailStep {
-  const exact = doc.entries[ref];
+  const exact = entryOf(doc, ref);
   // HIVE-DWIGHT-BG-REINVOKE (A): a discharging reply also upgrades an interim-replied entry.
   const discharging = !!replyAct && DISCHARGING_REPLY_ACTS.has(replyAct);
-  const candidates = [...(exact ? [exact] : []), ...Object.values(doc.entries).filter((e) => e.senderId === ref && e.id !== ref).sort(bySeq)]
+  const candidates = [...(exact ? [exact] : []), ...senderEntries(doc, ref).filter((e) => e.id !== ref).sort(bySeq)]
     .filter((e) => isOpenObligation(e) || (discharging && isInterimReplied(e)));
   const e = (replyTo ? candidates.find((c) => c.from === replyTo) : undefined) ?? candidates[0];
   if (!e) return unchanged(doc);
@@ -735,8 +1057,7 @@ export function applyPrune(doc: MailLedgerDoc, now: number, retentionMs = MAIL_A
     && Math.max(e.actedAt ?? e.updatedAt, e.repliedAt ?? 0, e.closedAt ?? 0) < now - retentionMs);
   if (!stale.length) return unchanged(doc);
   const d = new Draft(doc, now);
-  for (const e of stale) delete d.doc.entries[e.id];
-  d.changed.push(...stale.map((e) => e.id));
+  for (const e of stale) d.remove(e.id);
   return d.step();
 }
 
@@ -758,9 +1079,9 @@ function bySeq(a: MailEntry, b: MailEntry): number {
 
 /** The entries a reference names: the exact id first, else every sender_id alias match. */
 export function resolveEntries(doc: MailLedgerDoc, ref: string): MailEntry[] {
-  const exact = doc.entries[ref];
+  const exact = entryOf(doc, ref);
   if (exact) return [exact];
-  return Object.values(doc.entries).filter((e) => e.senderId === ref).sort(bySeq);
+  return senderEntries(doc, ref).sort(bySeq);
 }
 
 /** `ref` plus every id/sender_id it is an alias of in this ledger (§4.1 "resolve against either"). */
@@ -799,7 +1120,7 @@ export function openNotDeliveredIds(doc: MailLedgerDoc): string[] {
 export function applySetAside(doc: MailLedgerDoc, ids: Iterable<string>, on: boolean, now: number): MailStep {
   const d = new Draft(doc, now);
   for (const id of ids) {
-    const e = d.doc.entries[id];
+    const e = d.get(id)!;
     if (!e || e.state === 'acted' || !!e.setAsideAt === on) continue;
     d.put({ ...e, setAsideAt: on ? now : null, updatedAt: now });
   }
@@ -808,10 +1129,45 @@ export function applySetAside(doc: MailLedgerDoc, ids: Iterable<string>, on: boo
 
 /** fleet `inboxBacklog` (§3 #6): not acted. Work orders are acted by definition (N2). */
 export function backlogEntries(doc: MailLedgerDoc): MailEntry[] {
-  return Object.values(doc.entries).filter((e) => e.state !== 'acted').sort(bySeq);
+  const store = storeOf(doc);
+  const ix = indexOf(store);
+  if (!ix.backlog) {
+    let out: MailEntry[] | null = null;
+    if (ix.backlogBase && ix.backlogDirty) {
+      // LAG-LEDGER-SCANS-108: patch an earlier version's backlog with the ids changed since.
+      const dirty = ix.backlogDirty;
+      const kept = ix.backlogBase.filter((e) => !dirty.has(e.id));
+      const add: MailEntry[] = [];
+      for (const id of dirty) {
+        const e = storeGet(store, id);
+        if (e && e.state !== 'acted') add.push(e);
+      }
+      const merged = kept.concat(add.sort(bySeq)).sort(bySeq);
+      // Two entries that compare equal keep their key order in a full scan, which a patch cannot know:
+      // fall back to the scan. Sequence numbers are unique, so this does not happen.
+      let tie = false;
+      for (let i = 1; i < merged.length && !tie; i++) tie = bySeq(merged[i - 1], merged[i]) === 0;
+      if (!tie) out = merged;
+    }
+    if (!out) {
+      out = Object.values(doc.entries).filter((e) => e.state !== 'acted').sort(bySeq);
+      ledgerIndexStats.backlogBuilds++;
+    }
+    ix.backlog = out;
+    ix.backlogBase = null;
+    ix.backlogDirty = null;
+  }
+  return ix.backlog.slice();
 }
 
 export interface MailObligation { entry: MailEntry; ageMs: number }
+
+/** The three ledger queries the open-request view reads (MailLedger.obligationReader). */
+export interface MailObligationReader {
+  backlog(agentId: string): MailEntry[];
+  awaitingReply(agentId: string): MailObligation[];
+  openRequests(agentId: string): MailObligation[];
+}
 
 /** §4.3 `awaitingReply`: acted, requires_reply, not replied; age since delivery. */
 export function awaitingReplyEntries(doc: MailLedgerDoc, now: number): MailObligation[] {
@@ -1083,7 +1439,7 @@ export type IncomingClass = { kind: 'free' } | { kind: 'dup'; existingId: string
  */
 export function classifyIncoming(doc: MailLedgerDoc, msg: MailMessageLike, readExisting: (id: string) => ExistingMessage): IncomingClass {
   const content = mailContentHash(msg.subject ?? '', msg.body ?? '');
-  const inLedger = [doc.entries[msg.id], ...Object.values(doc.entries).filter((e) => e.senderId === msg.id && e.id !== msg.id)].filter(Boolean) as MailEntry[];
+  const inLedger = [entryOf(doc, msg.id), ...senderEntries(doc, msg.id).filter((e) => e.id !== msg.id)].filter(Boolean) as MailEntry[];
   for (const e of inLedger) {
     // No content key (a restored work order, whose body is unknown): never a duplicate.
     if (e.from === msg.from && typeof e.contentHash === 'string' && e.contentHash === content) return { kind: 'dup', existingId: e.id };
@@ -1126,7 +1482,7 @@ export function migrateFromInbox(agentId: string, inbox: DiskMessage[], now: num
   let doc = emptyLedger(agentId);
   for (const f of [...inbox].sort((a, b) => a.mtimeMs - b.mtimeMs || (a.id < b.id ? -1 : 1))) {
     doc = applyDelivered(doc, diskEntryMessage(f), now, { legacy: true, harness: true }).doc;
-    doc.entries[f.id] = { ...doc.entries[f.id], deliveredAt: Math.min(now, f.mtimeMs || now) };
+    putInPlace(doc, { ...entryOf(doc, f.id)!, deliveredAt: Math.min(now, f.mtimeMs || now) });
   }
   return doc;
 }
@@ -1173,7 +1529,7 @@ export function rebuildLedger(agentId: string, input: { inbox: DiskMessage[]; do
   }
   let doc = emptyLedger(agentId);
   const inboxIds = new Set(input.inbox.map((f) => f.id));
-  const put = (entry: MailEntry): void => { doc.entries[entry.id] = entry; doc.nextSeq = Math.max(doc.nextSeq, entry.seq + 1); };
+  const put = (entry: MailEntry): void => { putInPlace(doc, entry); doc.nextSeq = Math.max(doc.nextSeq, entry.seq + 1); };
   for (const f of [...input.inbox].sort((a, b) => a.mtimeMs - b.mtimeMs || (a.id < b.id ? -1 : 1))) {
     const e = ev.get(f.id);
     const base = entryFromMessage(diskEntryMessage(f), doc.nextSeq, f.mtimeMs || now, 'inbox', !e?.delivered || e.delivered.legacy === true);
@@ -1187,14 +1543,14 @@ export function rebuildLedger(agentId: string, input: { inbox: DiskMessage[]; do
     put({ ...base, state: 'acted', actedAt: f.mtimeMs, updatedAt: f.mtimeMs });
   }
   for (const [id, e] of ev) {
-    if (doc.entries[id] || !e.workOrder || (e.workOrder.ts ?? 0) < now - retentionMs) continue;
+    if (entryOf(doc, id) || !e.workOrder || (e.workOrder.ts ?? 0) < now - retentionMs) continue;
     const r = e.workOrder;
     const base = entryFromMessage({ id, from: typeof r.from === 'string' ? r.from : '?', act: typeof r.act === 'string' ? r.act : undefined, requires_reply: typeof r.requiresReply === 'boolean' ? r.requiresReply : undefined, sender_id: typeof r.senderId === 'string' ? r.senderId : undefined }, doc.nextSeq, r.ts ?? now, 'work-order', false);
     put({ ...base, actedAt: r.ts ?? now, updatedAt: r.ts ?? now });
   }
   for (const [id, e] of ev) {
-    const entry = doc.entries[id];
-    if (entry && e.replied) doc.entries[id] = { ...entry, repliedAt: e.replied.at, replyId: e.replied.replyId, ...(e.replied.replyAct ? { replyAct: e.replied.replyAct } : {}) };
+    const entry = entryOf(doc, id);
+    if (entry && e.replied) putInPlace(doc, { ...entry, repliedAt: e.replied.at, replyId: e.replied.replyId, ...(e.replied.replyAct ? { replyAct: e.replied.replyAct } : {}) });
   }
   const lastTs = Math.max(0, ...[...ev.values()].map((e) => e.lastTs));
   doc = { ...doc, lastActivityAt: lastTs || null };
@@ -1202,6 +1558,13 @@ export function rebuildLedger(agentId: string, input: { inbox: DiskMessage[]; do
 }
 
 /** Structural check of a parsed ledger. A document that fails it is treated as corrupt. */
+/** A ledger file's text as a ledger, or why it is not one (`load` rebuilds it then). */
+function parseLedgerText(raw: string, agentId: string): { doc: MailLedgerDoc | null; failure: string | null } {
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch (error) { return { doc: null, failure: `invalid JSON: ${error instanceof Error ? error.message : String(error)}` }; }
+  return validLedgerDoc(parsed, agentId) ? { doc: parsed, failure: null } : { doc: null, failure: 'invalid ledger structure' };
+}
+
 export function validLedgerDoc(x: unknown, agentId: string): x is MailLedgerDoc {
   if (!x || typeof x !== 'object') return false;
   const d = x as Partial<MailLedgerDoc>;
@@ -1332,6 +1695,9 @@ export interface MailLedgerOptions {
   appendLog: (row: Record<string, unknown>) => void;
   /** Log rows (oldest first) for a corrupt-ledger rebuild; bounded by the caller. */
   readLogRows?: () => unknown[];
+  /** LAG-NAMED-STALLS-RESIDUAL-108: the same rows read off the main thread, for a rebuild whose
+   *  ledger was read ahead (stateAsync). */
+  readLogRowsAsync?: () => Promise<unknown[]>;
   clock?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -1355,6 +1721,10 @@ interface AgentLedger {
   archiveAttempt: number;
   archiveFailLogged: Set<string>;
   writeFailLogged: boolean;
+  /** LAG-SYNC-WRITES-107: counts changes to `doc`; a write-behind save clears `dirty` only for the doc it wrote. */
+  rev: number;
+  /** A write-behind save of this ledger is in flight (it re-arms the timer when it ends). */
+  flying: boolean;
 }
 
 export class MailLedger {
@@ -1411,16 +1781,17 @@ export class MailLedger {
 
   /**
    * N1 (§11.17): the surfacing evidence reader failed twice in a row for these ids, so they were
-   * confirmed on the latency rule alone. Logs `mail-evidence-missing` and raises a UI notice
+   * confirmed on the latency rule alone; or, over http/mcp (MAIL-POSITIVE-RECEIPT,
+   * `confirmed` false), were NOT confirmed and will be re-surfaced. Logs `mail-evidence-missing` and raises a UI notice
    * through the `hive:integrity` banner (once per agent per session; the row is per call).
    */
-  noteEvidenceMissing(agentId: string, ids: string[], epoch: string, evidence: string): void {
+  noteEvidenceMissing(agentId: string, ids: string[], epoch: string, evidence: string, confirmed = true): void {
     if (!ids.length) return;
-    this.log({ kind: 'mail-evidence-missing', agentId, ids, epoch, evidence });
+    this.log({ kind: 'mail-evidence-missing', agentId, ids, epoch, evidence, confirmed });
     if (this.notices.has(agentId)) return;
     this.notices.set(agentId, {
       file: `state/mail/${agentId}.json`, quarantine: null, error: 'mail-evidence-missing',
-      notice: `Mail delivery evidence for ${agentId} could not be found in its ${evidence === 'codex-rollout' ? 'Codex rollout' : 'session transcript'}; messages were confirmed by hook timing instead. The transcript reader may need updating (see mail-evidence-missing in the log).`
+      notice: `Mail delivery evidence for ${agentId} could not be found in its ${evidence === 'codex-rollout' ? 'Codex rollout' : 'session transcript'}; ${confirmed ? 'messages were confirmed by hook timing instead' : 'those messages stay unconfirmed and are shown to it again, marked re-delivered, until it is found'}. The transcript reader may need updating (see mail-evidence-missing in the log).`
     });
   }
 
@@ -1573,50 +1944,152 @@ export class MailLedger {
     if (!this.hasAgent(agentId)) throw new Error(`mail ledger: no agent ${agentId} on this floor`);
     const st: AgentLedger = {
       agentId, file, doc: emptyLedger(agentId), dirty: false, timer: null, lastWriteAt: 0,
-      archive: new Set(), archiveTimer: null, archiveAttempt: 0, archiveFailLogged: new Set(), writeFailLogged: false
+      archive: new Set(), archiveTimer: null, archiveAttempt: 0, archiveFailLogged: new Set(), writeFailLogged: false, rev: 0, flying: false
     };
     this.ledgers.set(file, st);
     this.load(st);
     return st;
   }
 
-  private load(st: AgentLedger): void {
+  /**
+   * LAG-SYNC-IO-107: `state`, with a first load's file reads done off the main thread: the ledger
+   * file, the inbox listing and every inbox message (stat and read). `load` then runs as one
+   * ordered synchronous step over what was read, exactly as it does over its own reads. Concurrent
+   * callers share one flight per ledger. The synchronous `state` stays the last word: if it loaded
+   * this ledger while the files were being read (a delivery, any ledger call for the agent), what
+   * was read is dropped and its ledger is the answer. Every write to a ledger or by the ledger to
+   * an inbox goes through `state`, so nothing read here can be older than a loaded ledger.
+   * LAG-NAMED-STALLS-RESIDUAL-108: a corrupt ledger's rebuild is read here too (.done and the log
+   * rows; the sync log tail listed the hive folder and read every log file on the main thread).
+   * Only its quarantine rename and a missing body that came back still touch the disk in `load`.
+   */
+  private stateAsync(agentId: string): Promise<AgentLedger> {
+    if (!isValidMailId(agentId)) return Promise.reject(new Error(`mail ledger: invalid agent id ${JSON.stringify(agentId).slice(0, 80)}`));
+    const file = this.ledgerFile(agentId);
+    if (!file) return Promise.reject(new Error('mail ledger: hive is not enabled'));
+    const cached = this.ledgers.get(file);
+    if (cached) return Promise.resolve(cached);
+    const flying = this.loading.get(file);
+    if (flying) return flying;
+    const flight: Promise<AgentLedger> = (async () => {
+      const inboxDir = this.inboxDir(agentId)!;
+      if (!await statAsync(inboxDir).then(() => true, () => false)) return this.state(agentId);
+      let raw: string | null = null;
+      let failure: string | null = null;
+      try {
+        // LAG-SYNC-WRITES-107: a flush that overtook a save still in flight is read from memory.
+        raw = overtakenText(file) ?? await readFileAsync(file, 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') failure = `unreadable: ${error instanceof Error ? error.message : String(error)}`;
+      }
+      const dir = await this.readDirAsync(inboxDir);
+      // The text is parsed once, here: a ledger that will be rebuilt has its files read first.
+      const read = failure !== null ? { doc: null, failure } : raw !== null ? parseLedgerText(raw, agentId) : null;
+      let rebuild: { done: DiskMessage[]; logRows: unknown[] } | undefined;
+      if (read && !read.doc && this.opts.readLogRowsAsync) {
+        const done = (await this.readDirAsync(join(inboxDir, '.done'))).msgs;
+        let logRows: unknown[] = [];
+        try { logRows = await this.opts.readLogRowsAsync(); } catch { logRows = []; }
+        rebuild = { done, logRows };
+      }
+      // The hive moved, or the synchronous loader got there first: its answer stands.
+      if (this.ledgerFile(agentId) !== file || this.ledgers.has(file)) return this.state(agentId);
+      const st: AgentLedger = {
+        agentId, file, doc: emptyLedger(agentId), dirty: false, timer: null, lastWriteAt: 0,
+        archive: new Set(), archiveTimer: null, archiveAttempt: 0, archiveFailLogged: new Set(), writeFailLogged: false, rev: 0, flying: false
+      };
+      this.ledgers.set(file, st);
+      this.load(st, { raw, failure, inbox: dir.msgs, names: dir.names, read, rebuild });
+      return st;
+    })().finally(() => { if (this.loading.get(file) === flight) this.loading.delete(file); });
+    this.loading.set(file, flight);
+    return flight;
+  }
+  private readonly loading = new Map<string, Promise<AgentLedger>>();
+
+  /**
+   * LAG-NAMED-STALLS-RESIDUAL-108: load these agents' ledgers off the main thread (stateAsync), so
+   * the synchronous calls that follow find them loaded: a first load, and above all a corrupt
+   * ledger's rebuild, is then not read on the main thread. A load that fails (a name that is no
+   * agent here) is left to the synchronous call, which reports it.
+   */
+  async warm(agentIds: Iterable<string>): Promise<void> {
+    for (const id of agentIds) {
+      if (!isValidMailId(id)) continue;
+      const file = this.ledgerFile(id);
+      if (!file || this.ledgers.has(file)) continue;
+      try { await this.stateAsync(id); } catch { /* the synchronous call reports it */ }
+    }
+  }
+
+  /** `readDir` through node:fs/promises, plus every name in the folder (for `load`'s existence checks). */
+  private async readDirAsync(dir: string): Promise<{ msgs: DiskMessage[]; names: Set<string> }> {
+    let names: string[];
+    try { names = await readdirAsync(dir); } catch { return { msgs: [], names: new Set() }; }
+    const read = await Promise.all(names.map(async (n): Promise<DiskMessage | null> => {
+      if (!n.endsWith('.json')) return null;
+      const full = join(dir, n);
+      let mtimeMs = 0;
+      let msg: Partial<MailMessageLike> | null = null;
+      try {
+        const st = await statAsync(full);
+        if (!st.isFile()) return null;
+        mtimeMs = st.mtimeMs;
+        if (st.size <= MESSAGE_FILE_MAX_BYTES) {
+          const parsed = JSON.parse(await readFileAsync(full, 'utf8')) as unknown;
+          if (parsed && typeof parsed === 'object') msg = parsed as Partial<MailMessageLike>;
+        }
+      } catch { /* unparseable: still a message file on disk */ }
+      return { id: n.slice(0, -'.json'.length), msg, mtimeMs };
+    }));
+    return { msgs: read.filter((m): m is DiskMessage => m !== null), names: new Set(names) };
+  }
+
+  /** `pre` (stateAsync): the ledger file's text or read failure, the inbox's messages and its
+   *  names, already read; without it they are read here. `read`: the text parsed (null: no ledger
+   *  file); `rebuild`: what a corrupt ledger's rebuild reads besides the inbox. */
+  private load(st: AgentLedger, pre?: {
+    raw: string | null; failure: string | null; inbox: DiskMessage[]; names: Set<string>;
+    read: { doc: MailLedgerDoc | null; failure: string | null } | null;
+    rebuild?: { done: DiskMessage[]; logRows: unknown[] };
+  }): void {
     const now = this.now();
     const inboxDir = this.inboxDir(st.agentId)!;
     let raw: string | null = null;
     let failure: string | null = null;
-    try {
-      raw = readFileSync(st.file, 'utf8');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') failure = `unreadable: ${error instanceof Error ? error.message : String(error)}`;
+    if (pre) { raw = pre.raw; failure = pre.failure; }
+    else {
+      try {
+        // LAG-SYNC-WRITES-107: a flush that overtook a save still in flight is read from memory.
+        raw = overtakenText(st.file) ?? readFileSync(st.file, 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') failure = `unreadable: ${error instanceof Error ? error.message : String(error)}`;
+      }
     }
     if (raw === null && failure === null) {
       // No ledger yet: the one-shot §7.1 import (idempotent: once written, never repeated).
-      const inbox = this.readDir(inboxDir);
+      const inbox = pre ? pre.inbox : this.readDir(inboxDir);
       st.doc = migrateFromInbox(st.agentId, inbox, now);
       if (inbox.length) this.log({ kind: 'mail-ledger-migrated', agentId: st.agentId, imported: inbox.length });
       this.markDirty(st);
     } else {
-      let parsed: unknown = null;
-      if (failure === null) {
-        try { parsed = JSON.parse(raw!); } catch (error) { failure = `invalid JSON: ${error instanceof Error ? error.message : String(error)}`; }
-      }
-      if (failure === null && !validLedgerDoc(parsed, st.agentId)) failure = 'invalid ledger structure';
-      if (failure === null) st.doc = parsed as MailLedgerDoc;
-      else this.rebuildCorrupt(st, failure, now);
+      const read = pre?.read ?? (failure !== null ? { doc: null, failure } : parseLedgerText(raw!, st.agentId));
+      if (read.doc) st.doc = read.doc;
+      else this.rebuildCorrupt(st, read.failure!, now, pre);
     }
     // App restart with epochs open (§1.1, §2.4): they close abnormally.
     this.commit(st, applyRestartRecovery(st.doc, now));
     // Crash between an inbox write and the ledger write: the file is the evidence.
     const known = new Set(Object.keys(st.doc.entries));
-    for (const f of this.readDir(inboxDir)) {
+    for (const f of pre ? pre.inbox : this.readDir(inboxDir)) {
       if (known.has(f.id)) continue;
       this.commit(st, applyDelivered(st.doc, diskEntryMessage(f), now, { harness: true, reason: 'recovered' }));
     }
+    const inInbox = (id: string): boolean => pre ? pre.names.has(`${id}.json`) : existsSync(join(inboxDir, `${id}.json`));
     // Crash between the ledger write and the .done rename: finish the rename (idempotent). A
     // body-missing entry (Q15) whose file is back in inbox/ is redelivered instead.
     for (const e of Object.values(st.doc.entries)) {
-      if (e.state !== 'acted' || e.via !== 'inbox' || !existsSync(join(inboxDir, `${e.id}.json`))) continue;
+      if (e.state !== 'acted' || e.via !== 'inbox' || !inInbox(e.id)) continue;
       if (e.missingAt) { if (this.unparseableRecovered(st.agentId, e)) this.commit(st, applyReappeared(st.doc, e.id, now)); }
       else st.archive.add(e.id);
     }
@@ -1624,7 +2097,8 @@ export class MailLedger {
     if (st.archive.size) this.markDirty(st);
   }
 
-  private rebuildCorrupt(st: AgentLedger, error: string, now: number): void {
+  /** `pre`: the inbox, and with `rebuild` .done and the log rows, already read (stateAsync). */
+  private rebuildCorrupt(st: AgentLedger, error: string, now: number, pre?: { inbox: DiskMessage[]; rebuild?: { done: DiskMessage[]; logRows: unknown[] } }): void {
     // Never an empty ledger (G4): quarantine, rebuild from log + filesystem, tell the Human.
     let quarantine: string | null = `${st.file}.corrupt-${now}`;
     try {
@@ -1633,9 +2107,11 @@ export class MailLedger {
       try { copyFileSync(st.file, quarantine); } catch { quarantine = null; }
     }
     const inboxDir = this.inboxDir(st.agentId)!;
-    let logRows: unknown[] = [];
-    try { logRows = this.opts.readLogRows?.() ?? []; } catch { logRows = []; }
-    st.doc = rebuildLedger(st.agentId, { inbox: this.readDir(inboxDir), done: this.readDir(join(inboxDir, '.done')), logRows }, now);
+    let logRows: unknown[] = pre?.rebuild?.logRows ?? [];
+    if (!pre?.rebuild) { try { logRows = this.opts.readLogRows?.() ?? []; } catch { logRows = []; } }
+    const inbox = pre ? pre.inbox : this.readDir(inboxDir);
+    const done = pre?.rebuild ? pre.rebuild.done : this.readDir(join(inboxDir, '.done'));
+    st.doc = rebuildLedger(st.agentId, { inbox, done, logRows }, now);
     const entries = Object.keys(st.doc.entries).length;
     this.log({ kind: 'mail-ledger-corrupt', agentId: st.agentId, error, quarantine: quarantine ? basename(quarantine) : null, rebuiltEntries: entries });
     this.issues.set(st.file, { file: `state/mail/${st.agentId}.json`, quarantine: quarantine ? basename(quarantine) : null, error, repaired: true });
@@ -1663,9 +2139,84 @@ export class MailLedger {
 
   private markDirty(st: AgentLedger): void {
     st.dirty = true;
-    if (st.timer !== null) return;
+    st.rev++;
+    this.arm(st);
+  }
+
+  private arm(st: AgentLedger): void {
+    if (st.timer !== null || st.flying) return;
     const wait = Math.max(0, st.lastWriteAt + this.writeDelayMs - this.now());
-    st.timer = this.setTimer(() => { st.timer = null; this.flushState(st); }, wait);
+    st.timer = this.setTimer(() => {
+      st.timer = null;
+      if (fileWriteBehindOn()) this.flushBehind(st); else this.flushState(st);
+    }, wait);
+  }
+
+  /**
+   * LAG-SYNC-WRITES-107: the coalesce timer's save, off the main thread (tmp + rename, as flushState).
+   * The ledger in memory stays the truth, so nothing reads the file meanwhile. One save per ledger at a
+   * time; a change made during it keeps the ledger dirty and the timer is armed again when it ends. A
+   * synchronous flush during it (quit, dispose, flush()) wins: the save gives way. The `.done` renames
+   * run after the save, for the ids it recorded.
+   * LAG-ROUTE-WRITES-108: main only prunes and takes the snapshot. The hive check and the state/mail
+   * mkdir run inside the flight (async; neither mkdir can create the hive root), and the text is
+   * written in pieces (ledgerTextChunks), one per turn, byte for byte the flushState text.
+   */
+  private flushBehind(st: AgentLedger): void {
+    if (st.flying) return;
+    if (!st.dirty) { this.flushState(st); return; }   // nothing to write: only the pending archives
+    // MAIL-LEDGER-FLUSH-LAG-108: another write of this file is under way (a disposed ledger's last
+    // save, after a reset or a home change). The timer never writes the whole file on main for it:
+    // it waits one coalesce period and tries again, so this save starts after that one ends and
+    // its rename is the later one. quit, dispose and flush() stay the synchronous writers.
+    if (writeInFlight(st.file)) { st.lastWriteAt = this.now(); this.arm(st); return; }
+    st.doc = applyPrune(st.doc, this.now()).doc;
+    const root = this.rootDir();
+    if (!root || !st.file.startsWith(root)) { st.dirty = false; return; }
+    const failed = (error: unknown): void => {
+      if (!st.writeFailLogged) this.log({ kind: 'mail-ledger-write-failed', agentId: st.agentId, error: String(error) });
+      st.writeFailLogged = true;
+      st.lastWriteAt = this.now();
+      this.markDirty(st);
+    };
+    const doc = st.doc;
+    const rev = st.rev;
+    const acted = new Set(st.archive);
+    // A hive removed under us (tests, reset): never re-create it from a timer. mkdir without
+    // `recursive` fails ENOENT when the root is gone, and never makes it.
+    let gone = false;
+    const before = async (): Promise<boolean> => {
+      for (const dir of [join(root, 'state'), join(root, 'state', 'mail')]) {
+        try { await mkdirAsync(dir); } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'EEXIST') continue;
+          if (code === 'ENOENT') { gone = true; return false; }
+          throw error;
+        }
+      }
+      return true;
+    };
+    st.flying = true;
+    writeFileBehind(st.file, ledgerTextChunks(doc), undefined, before).then((result) => {
+      st.flying = false;
+      if (this.ledgers.get(st.file) !== st) return;   // disposed: its flush was the last word
+      if (gone && result === 'withdrawn') {
+        if (st.rev === rev) st.dirty = false;
+        else this.arm(st);
+        return;
+      }
+      if (result === 'published') {
+        st.lastWriteAt = this.now();
+        st.writeFailLogged = false;
+        if (st.rev === rev) st.dirty = false;
+        this.runArchives(st, acted);
+      }
+      if (st.dirty) this.arm(st);
+    }, (error) => {
+      st.flying = false;
+      if (this.ledgers.get(st.file) !== st) return;
+      failed(error);
+    });
   }
 
   private flushState(st: AgentLedger): void {
@@ -1678,6 +2229,7 @@ export class MailLedger {
       try {
         mkdirSync(join(root, 'state', 'mail'), { recursive: true });
         atomicWriteJson(st.file, st.doc);
+        noteSyncWrite(st.file, () => JSON.stringify(st.doc, null, 2));   // a save in flight gives way
         st.dirty = false;
         st.lastWriteAt = this.now();
         st.writeFailLogged = false;
@@ -1695,12 +2247,13 @@ export class MailLedger {
   /** The harness `.done` rename, after the ledger that records `acted` is on disk. Idempotent;
    *  a failure retries only the rename with backoff (`mail-archive-failed`, once per id), never
    *  re-surfaces: the ledger is authoritative. */
-  private runArchives(st: AgentLedger): void {
+  private runArchives(st: AgentLedger, only?: ReadonlySet<string>): void {
     if (!st.archive.size) return;
     const inboxDir = this.inboxDir(st.agentId);
     if (!inboxDir) return;
     const failed: string[] = [];
     for (const id of [...st.archive]) {
+      if (only && !only.has(id)) continue;   // acted after the save that just landed: the next save's
       const src = join(inboxDir, `${id}.json`);
       try {
         if (existsSync(src)) {
@@ -1752,6 +2305,12 @@ export class MailLedger {
     return this.docOrEmpty(agentId);
   }
 
+  /** LAG-LEDGER-DRAFT-COPY-108: one entry of an agent's ledger (loads it). A point lookup: unlike
+   *  `ledger(id).entries[x]`, it does not build the version's entries object. */
+  entry(agentId: string, id: string): MailEntry | undefined {
+    return entryOf(this.docOrEmpty(agentId), id);
+  }
+
   /**
    * §4.1 admission, BEFORE the inbox write. An invalid id, or an id colliding with different
    * content, gets a fresh `<ts>-<rand>` id with the sender's value kept as `sender_id`
@@ -1765,7 +2324,7 @@ export class MailLedger {
     let reassigned = false;
     const reassign = (reason: string): void => {
       let id = freshMailId(this.now());
-      for (let i = 0; i < 8 && (st.doc.entries[id] || existsSync(join(inboxDir, `${id}.json`)) || existsSync(join(inboxDir, '.done', `${id}.json`))); i++) id = freshMailId(this.now());
+      for (let i = 0; i < 8 && (entryOf(st.doc, id) || existsSync(join(inboxDir, `${id}.json`)) || existsSync(join(inboxDir, '.done', `${id}.json`))); i++) id = freshMailId(this.now());
       const senderId = cur.sender_id ?? senderIdValue(cur.id);
       this.log({ kind: 'mail-id-reassigned', agentId, from: cur.from, senderId, id, reason });
       cur = { ...cur, id, sender_id: senderId };
@@ -1810,7 +2369,7 @@ export class MailLedger {
    *  only the rename was left, e.g. a crash in between; never for a Q15/Q28 closed entry). */
   recordWorkOrderLeftover(agentId: string, msg: MailMessageLike): void {
     const st = this.state(agentId);
-    const e = st.doc.entries[msg.id];
+    const e = entryOf(st.doc, msg.id);
     if (e?.state === 'acted') {
       if (!e.missingAt) { st.archive.add(msg.id); this.markDirty(st); }
       return;
@@ -1829,7 +2388,7 @@ export class MailLedger {
    *  `staleObligations` found finished. Like the Human's close: no reply, no wake, not activity.
    *  Returns the ids closed. */
   autoCloseObligation(agentId: string, id: string, reason: string): string[] {
-    if (!id || !this.hasAgent(agentId) || !this.docOrEmpty(agentId).entries[id]) return [];
+    if (!id || !this.hasAgent(agentId) || !entryOf(this.docOrEmpty(agentId), id)) return [];
     const st = this.state(agentId);
     return this.commit(st, applyCloseObligation(st.doc, id, this.now(), reason)).changed;
   }
@@ -1927,7 +2486,7 @@ export class MailLedger {
     const st = this.state(agentId);
     const step = this.commit(st, applyParseFailed(st.doc, id, this.inboxFileSig(agentId, id) ?? '-', this.now()));
     if (!step.changed.length) return 'none';
-    if (st.doc.entries[id]?.state !== 'acted') return 'counted';
+    if (entryOf(st.doc, id)?.state !== 'acted') return 'counted';
     this.notices.set(`${agentId}|body-unparseable`, {
       file: `agents/${agentId}/inbox/${id}.json`, quarantine: null, error: 'mail-body-unparseable',
       notice: `A hive message for ${agentId} (${id}) could not be read (its file is damaged or too large) after ${MAIL_UNPARSEABLE_AFTER} tries, so it was closed without reaching the agent. It comes back if the file is repaired (see mail-body-unparseable in the log).`
@@ -1956,7 +2515,7 @@ export class MailLedger {
     const now = this.now();
     const reappeared: string[] = [];
     for (const id of onDisk) {
-      const known = st.doc.entries[id];
+      const known = entryOf(st.doc, id);
       // Q15: a body-missing entry whose file is back: a new delivered transition.
       if (known?.missingAt && known.state === 'acted') {
         // Q28: an unparseable-closed file comes back only when it changed AND now parses.
@@ -2044,7 +2603,55 @@ export class MailLedger {
   private docOrEmpty(agentId: string): MailLedgerDoc {
     return this.hasAgent(agentId) ? this.state(agentId).doc : emptyLedger(agentId);
   }
+  /**
+   * LAG-SYNC-IO-107: `backlog`, `awaitingReply` and `openRequests` for these agents with no
+   * synchronous fs on the main thread once their ledgers are loaded. Each of the three queries
+   * runs `hasAgent`, an existsSync of the agent's inbox: three per agent per `hive:mailObligations`
+   * call, which held main for 1278 ms under disk load (1.1.106 stall row). Here the inbox of
+   * each agent is stat'ed once, off the main thread and in parallel, and the queries then read
+   * the ledgers in memory. The answers are the synchronous ones: no inbox = the empty ledger; a
+   * ledger that cannot be had = the query throws.
+   *
+   * A ledger not loaded yet this session loads through `stateAsync`: its files are read off the
+   * main thread, then the import, restart recovery and repair run as the one ordered step they are.
+   */
+  async obligationReader(agentIds: string[]): Promise<MailObligationReader> {
+    const present = new Map<string, boolean>();
+    await Promise.all([...new Set(agentIds)].map(async (id) => {
+      const inbox = isValidMailId(id) ? this.inboxDir(id) : null;
+      present.set(id, !!inbox && await statAsync(inbox).then(() => true, () => false));
+    }));
+    const failed = new Set<string>();
+    for (const [id, here] of present) {
+      if (!here) continue;
+      const file = this.ledgerFile(id);
+      if (file && this.ledgers.has(file)) continue;
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+      try { await this.stateAsync(id); } catch { failed.add(id); }
+    }
+    const doc = (id: string): MailLedgerDoc => {
+      if (!present.get(id)) return emptyLedger(id);
+      const file = this.ledgerFile(id);
+      const st = file && !failed.has(id) ? this.ledgers.get(file) : undefined;
+      if (!st) throw new Error(`mail ledger: no ledger for ${id}`);
+      return st.doc;
+    };
+    return {
+      backlog: (id) => backlogEntries(doc(id)),
+      awaitingReply: (id) => awaitingReplyEntries(doc(id), this.now()),
+      openRequests: (id) => openRequestEntries(doc(id), this.now())
+    };
+  }
   pending(agentId: string): MailEntry[] { return pendingEntries(this.docOrEmpty(agentId)); }
+  /** LAG-SYNC-IO-107: this agent's ledger if it is loaded, with no file access at all (null when
+   *  it is not loaded). The object is replaced whenever the ledger changes, so two calls that
+   *  return the same object saw no change between them. */
+  loadedDoc(agentId: string): MailLedgerDoc | null {
+    const file = isValidMailId(agentId) ? this.ledgerFile(agentId) : null;
+    return (file ? this.ledgers.get(file)?.doc : null) ?? null;
+  }
+  /** `pending` over a ledger from `loadedDoc`. */
+  pendingIn(doc: MailLedgerDoc): MailEntry[] { return pendingEntries(doc); }
   n1Due(agentId: string): string[] { return n1DueIds(this.docOrEmpty(agentId)); }
   openNotDelivered(agentId: string): string[] { return openNotDeliveredIds(this.docOrEmpty(agentId)); }
   backlog(agentId: string): MailEntry[] { return backlogEntries(this.docOrEmpty(agentId)); }

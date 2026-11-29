@@ -44,7 +44,7 @@ function fakeOwner(decide = () => 'COMMITTED') {
 
 async function floor(t, { decide } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-inbox-wake-'));
-  t.after(() => { hive.dispose(); fs.rmSync(home, { recursive: true, force: true }); });
+  t.after(async () => { hive.dispose(); await hive.drainReads(); fs.rmSync(home, { recursive: true, force: true }); });
   const immediates = [];
   const intervals = [];
   const watchers = new Map();
@@ -77,6 +77,7 @@ async function floor(t, { decide } = {}) {
   const flush = async () => {
     for (let i = 0; i < 20; i++) {
       while (immediates.length) immediates.shift()();
+      await hive.routerIdle();                       // routing passes are async (ROUTER-ASYNC-DELIVER-107)
       await new Promise((r) => setImmediate(r));   // let settled promises land
       if (!immediates.length) return;
     }

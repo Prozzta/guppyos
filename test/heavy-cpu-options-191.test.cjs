@@ -23,6 +23,7 @@ require('./tools/own-job.cjs');
  *   M12 a const that is not provably one string is read anyway (shadowed, reassigned, a parameter)
  *   M13 the helper's second cmd re-parses the `;` line's rest (carets lost, %VAR% expanded twice)
  * test/tools/heavy-cpu-shell-mutants.cjs runs M11-M13 and more.
+ * The LIVE Bash join cell (B1) runs in the serial perf lane: test/perf/heavy-cpu-live-bash-b1.perf.cjs.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -144,7 +145,8 @@ test('HeavyJobs: the job is made with the options in force, then the call is rew
   const id = j.ids()[0];
   assert.deepEqual(f.sent, [`create ${id} 0 1`]);
   assert.equal(w.command, `guppy-heavyjob join ${id} 0 1; npm ci`);
-  assert.equal(logs[0].action, 'wrap');
+  // HEAVY-JOB-CREATE-TIMEOUT-UNHELD-108: the helper's first answer logs its helper-start row, then the wrap.
+  assert.deepEqual(logs.slice(0, 2).map((l) => l.action), ['helper-start', 'wrap']);
   // Elsewhere nothing is wrapped; without the helper nothing is wrapped.
   assert.equal(await new C.HeavyJobs({ platform: 'linux', options: () => opts.o, exe: () => 'x', channel: f.channel }).begin('a', { command: 'npm ci' }), null);
   assert.equal(await new C.HeavyJobs({ platform: 'win32', options: () => opts.o, exe: () => null, channel: f.channel }).begin('a', { command: 'npm ci' }), null);
@@ -228,7 +230,7 @@ async function server(t, limit, o) {
   process.env.HOME = home; process.env.USERPROFILE = home;
   assert.equal(os.homedir(), home, 'HOME jailed before any hive');
   const hive = new HiveManager(() => home);
-  t.after(() => { if (ph === undefined) delete process.env.HOME; else process.env.HOME = ph; if (pu === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = pu; hive.dispose(); fs.rmSync(home, { recursive: true, force: true }); });
+  t.after(async () => { if (ph === undefined) delete process.env.HOME; else process.env.HOME = ph; if (pu === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = pu; hive.dispose(); await hive.drainReads(); fs.rmSync(home, { recursive: true, force: true }); });
   for (const id of ['a1', 'a2']) await hive.ensureAgent({ id, name: id, provider: 'claude', cwd: home });
   const control = { takeSteer: () => null, shouldHalt: () => false, toolDecision: () => ({ deny: false }) };
   const s = new HookServer(hive, () => null, () => ({ notifications: false }), control, undefined);
@@ -378,105 +380,62 @@ test('CODEX-CMD-COMPUTED-SHELL-192: a shell named by a const of one string reads
 
 const CSC =path.join(process.env.WINDIR || 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
 
-test('LIVE Bash join keeps its marker for repeated, sibling and background self-queries without LOCALAPPDATA residue (B1)',
-  { skip: process.platform !== 'win32' || !fs.existsSync(path.join(__dirname, '..', 'resources', 'heavyjob', 'bin', 'guppy-heavyjob.exe')) ? 'Windows helper not built' : false, timeout: 30_000 },
-  async () => {
-    const { spawn, spawnSync } = require('node:child_process');
-    const exe = path.join(__dirname, '..', 'resources', 'heavyjob', 'bin', 'guppy-heavyjob.exe');
-    const bash = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'bin', 'bash.exe');
-    if (!fs.existsSync(bash)) return;
-    const id = `hcpu-b1-${process.pid}`;
-    const markerJail = fs.mkdtempSync(path.join(os.tmpdir(), 'hcpu-markers-'));
-    const env = { ...process.env, LOCALAPPDATA: markerJail };
-    const knownLocal = spawnSync('powershell.exe', ['-NoProfile', '-Command', '[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)'], { encoding: 'utf8', env: require('./tools/ps-env.cjs').psEnv(process.env), windowsHide: true }).stdout.trim();
-    const knownRoot = path.join(knownLocal, 'Munder Difflin', 'Guppy', 'heavyjob-markers');
-    const quote = (s) => `'${s.replace(/'/g, "'\\\"'\\\"'")}'`;
-    const expected = { background: false, cap: true, rate: 5000, affinity: null };
-    const serve = spawn(exe, ['serve'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env });
-    let buffer = ''; const replies = [];
-    serve.stdout.setEncoding('utf8');
-    serve.stdout.on('data', (chunk) => {
-      buffer += chunk;
-      let newline;
-      while ((newline = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
-        if (/"event"/.test(line)) continue;
-        const resolve = replies.shift(); if (resolve) resolve(JSON.parse(line));
-      }
-    });
-    const ask = (line) => new Promise((resolve) => { replies.push(resolve); serve.stdin.write(`${line}\n`); });
-     const assertQueries = async (line, count) => {
-      const name = `${id}-${count}`;
-      assert.deepEqual(await ask(`create ${name} 0 1`), { ok: true });
-      try {
-        const r = spawnSync(bash, ['-lc', `${quote(exe)} join ${name} 0 1; ${line}`], { encoding: 'utf8', windowsHide: true, env });
-        assert.equal(r.status, 0, r.stderr);
-        const rows = r.stdout.trim().split(/\r?\n/).filter(Boolean).map(JSON.parse);
-        assert.equal(rows.length, count, r.stdout);
-        for (const row of rows) assert.deepEqual(row, expected, r.stderr);
-       } finally { assert.deepEqual(await ask(`close ${name}`), { ok: true }); }
-     };
-    const waitReady = (child) => new Promise((resolve, reject) => {
-      let out = '';
-      const fail = (e) => reject(new Error(`held shell did not become ready: ${e.message || e}\n${out}`));
-      child.stdout.setEncoding('utf8');
-      child.stdout.on('data', (d) => { out += d; child.hcpuOutput = out; if (out.includes('READY\n')) resolve(out); });
-      child.once('error', fail);
-      child.once('exit', (code) => { if (!out.includes('READY\n')) fail(`exit ${code}`); });
-    });
-    const waitExit = (child) => new Promise((resolve) => child.exitCode === null ? child.once('exit', resolve) : resolve());
-    const heldShell = (name, cap, queryFile) => {
-      const program = queryFile
-        ? `echo READY; sleep 1; ${quote(exe)} self-query > ${quote(queryFile)}`
-        : 'echo READY; sleep 2';
-      return spawn(bash, ['-lc', `${quote(exe)} join ${name} 0 ${cap ? 1 : 0}; ${program}`], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env });
-    };
-    let capName; let uncappedName; let capped; let uncapped;
-    try {
-      // The same shell, two separately spawned Node processes, and a background command all find
-      // the still-live shell marker.  A marker is lifetime state, not a one-shot query token.
-      await assertQueries(`${quote(exe)} self-query; ${quote(exe)} self-query; ${quote(exe)} self-query`, 3);
-      const nodeExe = exe.replace(/\\/g, '/');
-      const nodeQuery = `${quote(process.execPath)} -e ${quote(`process.stdout.write(require("node:child_process").execFileSync(${JSON.stringify(nodeExe)}, ["self-query"], {encoding:"utf8"}))`)}`;
-       await assertQueries(`${nodeQuery}; ${nodeQuery}`, 2);
-       await assertQueries(`${quote(exe)} self-query; ${quote(exe)} self-query & wait`, 2);
-       // A marker folder is shared by this Windows user, so only membership of the querying child
-       // can select it.  Hold a cap live and prove an unrelated process does not borrow it.
-       capName = `${id}-live-cap`; uncappedName = `${id}-live-uncapped`;
-       assert.deepEqual(await ask(`create ${capName} 0 1`), { ok: true });
-       assert.deepEqual(await ask(`create ${uncappedName} 0 0`), { ok: true });
-        const markerRoot = path.join(markerJail, 'Munder Difflin', 'Guppy', 'heavyjob-markers');
-       try {
-         const queryFile = path.join(process.env.TEMP || os.tmpdir(), `${capName}.json`);
-          capped = heldShell(capName, true, queryFile); await waitReady(capped);
-          assert.ok(fs.existsSync(markerRoot), 'the held native helper writes markers inside this file\'s jailed LocalAppData');
-         const unrelated = JSON.parse(spawnSync(exe, ['self-query'], { encoding: 'utf8', windowsHide: true, env }).stdout.trim());
-         assert.equal(unrelated.cap, false, 'an unrelated process cannot take another shell\'s capped marker');
-         uncapped = heldShell(uncappedName, false, false); await waitReady(uncapped);
-         await waitExit(capped);
-         const row = JSON.parse(fs.readFileSync(queryFile, 'utf8'));
-         fs.rmSync(queryFile, { force: true });
-         assert.deepEqual(row, expected, 'a capped caller ignores a newer live uncapped marker');
-       } finally {
-         if (capped && capped.exitCode === null) capped.kill();
-         if (uncapped && uncapped.exitCode === null) uncapped.kill();
-         await Promise.all([capped, uncapped].filter(Boolean).map(waitExit));
-         assert.deepEqual(await ask(`close ${capName}`), { ok: true });
-         assert.deepEqual(await ask(`close ${uncappedName}`), { ok: true });
-       }
-     } finally {
-       try { serve.stdin.end(); } catch { /* gone */ }
-       if (serve.exitCode === null) await new Promise((resolve) => serve.once('exit', resolve));
-       fs.rmSync(markerJail, { recursive: true, force: true });
-     }
-    // Do not snapshot/diff another user's shared marker folder: only this test's identifiers matter.
-    const forbidden = [id, capName, uncappedName, capped?.pid, uncapped?.pid].filter(Boolean).map(String);
-    const knownFiles = fs.existsSync(knownRoot) ? fs.readdirSync(knownRoot) : [];
-    for (const file of knownFiles) {
-      const body = fs.readFileSync(path.join(knownRoot, file), 'utf8');
-      assert.ok(!forbidden.some((token) => file.includes(token) || body.includes(token)), `jailed B1 leaked marker ${file} into real LocalAppData`);
-    }
-  });
+// FLAKE-HEAVY-CPU-OPTIONS-191-B1: the LIVE Bash join cell (B1) holds a 30 s wall-clock bound over
+// about 20 process starts in a row, so it runs in the SERIAL perf lane
+// (test/perf/heavy-cpu-live-bash-b1.perf.cjs; run-tests.cjs runs it after the parallel suite). In the
+// parallel suite each start was 10 to 25 times slower and the bound measured the machine.
+test('the LIVE Bash join cell (B1) lives in the serial perf lane, with its 30 s bound, its sleeps and all 13 asserts', () => {
+  const perf = fs.readFileSync(path.join(__dirname, 'perf', 'heavy-cpu-live-bash-b1.perf.cjs'), 'utf8');
+  assert.equal((perf.match(/^test\(/gm) || []).length, 1, 'one cell');
+  assert.match(perf, /^test\('LIVE Bash join keeps its marker for repeated, sibling and background self-queries without LOCALAPPDATA residue \(B1\)',\r?\n  \{ skip: [^\n]*'Windows helper not built' : false, timeout: 30_000 \},/m);
+  assert.equal((perf.match(/\bassert\.\w+\(/g) || []).length, 13, 'every assert of the cell moved with it');
+  assert.equal((perf.match(/await assertQueries\(/g) || []).length, 3, 'the three bash lines');
+  assert.ok(perf.includes('`echo READY; sleep 1; ${quote(exe)} self-query > ${quote(queryFile)}`'), 'the capped held shell');
+  assert.ok(perf.includes("'echo READY; sleep 2'"), 'the uncapped held shell');
+  assert.ok(perf.includes("jailed B1 leaked marker ${file} into real LocalAppData"), 'the residue check');
+  const here = fs.readFileSync(__filename, 'utf8');
+  assert.equal((here.match(/^test\('LIVE Bash join /gm) || []).length, 0, 'the cell runs once, in the lane');
+});
+
+// B1-MARKER-LEAK-CHECK-SUBSTRING-MATCH-108: B1's residue check matches whole fields, not substrings.
+// A suite went red on the foreign live marker guppy-heavy-job-120004-134394070585547747.marker, whose
+// creation-time tail (or body) can hold a short pid's digits, and the red could not name the token.
+test('B1 residue check: a real escape is red and names its token; a foreign marker that holds the pid digits is not a leak', () => {
+  const { markerLeaks } = require('./tools/b1-marker-leak.cjs');
+  const marks = { id: 'hcpu-b1-4321', names: ['hcpu-b1-4321-live-cap', 'hcpu-b1-4321-live-uncapped'], pids: [39407, 8812] };
+  const one = (file, body) => markerLeaks([{ file, body }], marks).map(({ token, where }) => `${where}=${token}`);
+  // The old rule: any file whose name or body CONTAINS a token.
+  const oldRule = (file, body) => ['hcpu-b1-4321', 'hcpu-b1-4321-live-cap', 'hcpu-b1-4321-live-uncapped', '39407', '8812'].some((t) => file.includes(t) || body.includes(t));
+  const foreign = [
+    ['guppy-heavy-job-120004-134394039407547747.marker', 'Local\\guppy-heavy-creed-mukyiphw-mwkoyh97-44'], // the pid in the time tail
+    ['guppy-heavy-job-394071-134394070585547747.marker', 'Local\\guppy-heavy-creed-mukyiphw-mwkoyh97-44'], // the pid inside a longer pid
+    ['guppy-heavy-job-120004-134394070585547747.marker', 'Local\\guppy-heavy-x-88120-3'], // the pid inside a foreign job name
+    ['guppy-heavy-job-120004-134394070585547747.marker', 'Local\\guppy-heavy-hcpu-b1-43210-live-cap'], // another B1 run, a longer pid
+  ];
+  for (const [file, body] of foreign) {
+    assert.ok(oldRule(file, body), `fixture ${file} ${body} trips the old substring rule (red-before)`);
+    assert.deepEqual(one(file, body), [], `foreign ${file} ${body} is not B1's`);
+  }
+  // A real escape: B1's own marker in the real folder (its body names a B1 job) stays red.
+  assert.deepEqual(one('guppy-heavy-job-77777-134394070585547747.marker', 'Local\\guppy-heavy-hcpu-b1-4321-live-uncapped'), ['body (job name)=hcpu-b1-4321']);
+  assert.deepEqual(one('guppy-heavy-job-39407-134394070585547747.marker', 'Local\\guppy-heavy-hcpu-b1-4321-live-cap\r\n'), ['file name (pid field)=39407', 'body (job name)=hcpu-b1-4321']);
+  assert.deepEqual(one('guppy-heavy-job-77777-134394070585547747.marker', ' \r\nLocal\\guppy-heavy-hcpu-b1-4321-3'), ['body (job name)=hcpu-b1-4321'], 'a body padded before the job name is still read as a job name');
+  // Pid reuse (Jim MUST 1): a foreign shell got a B1 pid after it exited; its body names its own job.
+  assert.deepEqual(one('guppy-heavy-job-39407-134394070585547747.marker', 'Local\\guppy-heavy-creed-mukyiphw-mwkoyh97-44'), [], 'a reused pid with a foreign job body is not a leak');
+  assert.deepEqual(one('guppy-heavy-job-39407-134394070585547747.marker', ''), ['file name (pid field)=39407'], 'an empty (torn) body keeps the pid-field red');
+  assert.deepEqual(one('guppy-heavy-job-5150-134394070585547747.marker', 'Local\\guppy-heavy-hcpu-b1-4321-3'), ['body (job name)=hcpu-b1-4321'], 'a self-query job');
+  assert.deepEqual(one('guppy-heavy-job-5150-134394070585547747.marker', 'Local\\guppy-heavy-hcpu-b1-4321'), ['body (job name)=hcpu-b1-4321'], 'the bare id');
+  // Shapes the helper never writes: bounded tokens only, field by field for JSON.
+  assert.deepEqual(one('hcpu-b1-4321.tmp', ''), ['file name (not a marker name)=hcpu-b1-4321']);
+  assert.deepEqual(one('xhcpu-b1-43210.tmp', ''), []);
+  assert.deepEqual(one('stray.json', '{"pid":39407,"t":"1343940394075"}'), ['body JSON.pid=39407']);
+  assert.deepEqual(one('stray.txt', 'owner 8812 at 1343940394075'), ['body=8812']);
+  // The cell prints the token, where, and the forbidden list on a red.
+  const perf = fs.readFileSync(path.join(__dirname, 'perf', 'heavy-cpu-live-bash-b1.perf.cjs'), 'utf8');
+  assert.match(perf, /markerLeaks\(entries, marks\)/, 'the cell uses the bounded check');
+  assert.ok(perf.includes('${where} matched ${JSON.stringify(token)}') && perf.includes('forbidden: ${JSON.stringify(marks)}'), 'a red names the token, where it matched and the forbidden list');
+  assert.doesNotMatch(perf, /file\.includes\(token\)|body\.includes\(token\)/, 'no substring match is left');
+});
 
 test('LIVE cmd: the `&` join line leaves the command exactly as cmd runs it (output and exit code), and its processes are in the job',
   { skip: process.platform !== 'win32' ? 'cmd is Windows-only' : !fs.existsSync(CSC) ? `no in-box csc at ${CSC}` : false, timeout: 120_000 },

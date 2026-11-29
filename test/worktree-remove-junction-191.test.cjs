@@ -12,6 +12,7 @@ require('./tools/own-job.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { rmTree } = require('./tools/rm-tree.cjs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
@@ -22,7 +23,7 @@ const git = loadTs('src/main/git.ts');
 const WIN = process.platform === 'win32';
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'wtj191-'));
-test.after(() => fs.rmSync(ROOT, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+test.after(() => rmTree(ROOT, { maxRetries: 10, retryDelay: 50 }));
 const run = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8' });
 
 /** A repo with one commit (node_modules ignored, as in Guppy's), a worktree of it, and two link
@@ -45,7 +46,7 @@ function setup(t) {
     fs.writeFileSync(path.join(dir, 'pkg', 'SENTINEL'), name);
     return dir;
   };
-  t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  t.after(() => rmTree(base, { maxRetries: 10, retryDelay: 50 }));
   return { base, repo, wt, target };
 }
 const sentinel = (dir) => path.join(dir, 'pkg', 'SENTINEL');
@@ -154,9 +155,119 @@ test('a worktree with no links, or already gone: removeWorktree behaves as befor
   assert.notEqual(again.refused, true, 'a missing worktree is not a link refusal');
 });
 
-test('the worker scratch dir (rmSync recursive): a junction inside is removed as a link, its target survives', (t) => {
-  // removeWorkerScratch deletes HIVE_ROOT/agents/<id> with rmSync({recursive}); Node removes a
-  // junction/symlink there as a link. Pinned so a runtime change cannot reopen the hole silently.
+test('removeWorktree refuses a foreign worktree, a link root, and the primary clone before unlinking anything (A23)', async (t) => {
+  const ours = setup(t);
+  const foreign = setup(t);
+  const foreignLinkTarget = foreign.target('foreign-shared');
+  const foreignLink = path.join(foreign.wt, 'node_modules');
+  fs.symlinkSync(foreignLinkTarget, foreignLink, 'junction');
+  const wrongRepo = await git.removeWorktree(ours.repo, foreign.wt);
+  assert.equal(wrongRepo.refused, true, 'a worktree registered to another repository is refused');
+  assert.equal(fs.existsSync(foreignLink), true, 'the foreign worktree was not touched');
+  assert.equal(fs.existsSync(sentinel(foreignLinkTarget)), true, 'its junction target survives');
+
+  const rootLink = path.join(ours.base, 'wt-link');
+  fs.symlinkSync(ours.wt, rootLink, 'junction');
+  const linkedRoot = await git.removeWorktree(ours.repo, rootLink);
+  assert.equal(linkedRoot.refused, true, 'a path that is itself a junction is refused');
+  assert.equal(fs.existsSync(rootLink), true, 'the root junction remains');
+  assert.equal(fs.existsSync(path.join(ours.wt, 'a.txt')), true, 'its target worktree remains');
+
+  const mainTarget = ours.target('main-shared');
+  const mainLink = path.join(ours.repo, 'node_modules');
+  fs.symlinkSync(mainTarget, mainLink, 'junction');
+  const primary = await git.removeWorktree(ours.repo, ours.repo);
+  assert.equal(primary.refused, true, 'the primary clone is never a removable linked worktree');
+  assert.equal(fs.existsSync(mainLink), true, 'the primary clone was not pre-unlinked');
+  assert.equal(fs.existsSync(sentinel(mainTarget)), true, 'the primary clone junction target survives');
+});
+
+test('removeWorktree refuses a registered worktree path replaced by a junction before it can traverse the victim (A23 L)', async (t) => {
+  const s = setup(t);
+  const parked = path.join(s.base, 'parked-worktree');
+  const victim = s.target('victim');
+  const victimLinkTarget = s.target('victim-link-target');
+  const victimLink = path.join(victim, 'node_modules');
+  fs.symlinkSync(victimLinkTarget, victimLink, 'junction');
+  fs.renameSync(s.wt, parked);
+  fs.symlinkSync(victim, s.wt, 'junction');
+  const r = await git.removeWorktree(s.repo, s.wt);
+  assert.equal(r.refused, true, 'the registered root junction is refused before traversal');
+  assert.equal(fs.lstatSync(s.wt).isSymbolicLink(), true, 'the registered root junction remains');
+  assert.equal(fs.existsSync(victimLink), true, 'the victim junction was not unlinked');
+  assert.equal(fs.existsSync(sentinel(victimLinkTarget)), true, 'the victim junction target survives');
+  assert.equal(fs.existsSync(sentinel(victim)), true, 'the victim tree survives');
+});
+
+test('removeWorktree refuses when root inspection or worktree listing cannot prove ownership (A23 I/E)', async (t) => {
+  const s = setup(t);
+  const shared = s.target('shared');
+  const link = path.join(s.wt, 'node_modules');
+  fs.symlinkSync(shared, link, 'junction');
+  const plain = path.join(s.base, 'not-a-repo');
+  fs.mkdirSync(plain);
+  const listError = await git.removeWorktree(plain, s.wt);
+  assert.equal(listError.refused, true, 'a worktree-list error is fail-closed');
+  assert.equal(fs.existsSync(link), true, 'the list-error path did not unlink anything');
+  assert.equal(fs.existsSync(sentinel(shared)), true, 'the list-error target survives');
+
+  const realLstat = fs.promises.lstat;
+  fs.promises.lstat = async (p) => {
+    if (p === s.wt) throw Object.assign(new Error('EACCES: denied'), { code: 'EACCES' });
+    return realLstat(p);
+  };
+  t.after(() => { fs.promises.lstat = realLstat; });
+  const inspectError = await git.removeWorktree(s.repo, s.wt);
+  assert.equal(inspectError.refused, true, 'a root-inspection error is fail-closed');
+  assert.equal(fs.existsSync(link), true, 'the inspection-error path did not unlink anything');
+  assert.equal(fs.existsSync(sentinel(shared)), true, 'the inspection-error target survives');
+});
+
+test('removeWorktree matches a registered Windows worktree path without case sensitivity (A23 C)', { skip: !WIN }, async (t) => {
+  const s = setup(t);
+  const r = await git.removeWorktree(s.repo, s.wt.toUpperCase());
+  assert.equal(r.ok, true, r.error);
+  assert.equal(fs.existsSync(s.wt), false, 'the differently-cased registered worktree was removed');
+});
+
+test('the worker scratch dir (removeWorkerScratch): the removal it makes takes a junction inside as a link, THE TARGET SURVIVES on Node and on Electron', async (t) => {
+  // The safety claim (data loss if it fails), on whichever runtime runs this file: the suite runs it
+  // under Node and under Electron as Node. index.ts cannot be loaded in a test, so this makes the one
+  // call removeWorkerScratch makes on its folder, removePathLinkSafe(dir), and pins that the function
+  // makes that call and no other removal.
+  // RED-BEFORE: with removePathLinkSafe put back to a raw recursive rmSync the two sentinels are gone
+  // under Electron; with removeWorkerScratch put back to a raw recursive rmSync the pin fails.
+  const s = setup(t);
+  const shared = s.target('shared');
+  const nested = s.target('nested');
+  const scratch = path.join(s.base, 'agents', 'worker-1');
+  fs.mkdirSync(path.join(scratch, 'outbox'), { recursive: true });
+  fs.writeFileSync(path.join(scratch, 'memory.md'), 'notes');
+  fs.writeFileSync(path.join(scratch, 'outbox', 'm.json'), '{}');
+  fs.symlinkSync(shared, path.join(scratch, 'node_modules'), 'junction');
+  fs.mkdirSync(path.join(scratch, 'work', 'deep'), { recursive: true });
+  fs.symlinkSync(nested, path.join(scratch, 'work', 'deep', 'j'), 'junction');
+
+  await loadTs('src/main/linkSafeRemove.ts').removePathLinkSafe(scratch);
+  assert.equal(fs.existsSync(scratch), false, 'the scratch dir is gone');
+  assert.equal(fs.existsSync(sentinel(shared)), true, 'THE JUNCTION TARGET SURVIVES');
+  assert.equal(fs.existsSync(sentinel(nested)), true, 'A NESTED JUNCTION TARGET SURVIVES');
+
+  const src = codeOnly(readSource('src/main/index.ts')).replace(/\r\n/g, '\n');
+  const a = src.indexOf('async function removeWorkerScratch(workerId: string): Promise<void> {');
+  const b = src.indexOf('\n}\n', a);
+  assert.ok(a >= 0 && b > a, 'index.ts has removeWorkerScratch');
+  const body = src.slice(a, b);
+  assert.match(body, /try \{ await removePathLinkSafe\(dir\); \}/, 'removeWorkerScratch removes its folder with removePathLinkSafe, awaited');
+  assert.doesNotMatch(body, /\brm(Sync)?\(|\brmdir(Sync)?\(|\bunlink(Sync)?\(/, 'and with nothing else');
+});
+
+test('RUNTIME PIN (documentation only, no product code): a raw recursive rmSync removes a junction inside a folder as a link under Node, and deletes THROUGH it under Electron on Windows', (t) => {
+  // Why removeWorkerScratch does not use rmSync({recursive}) (ELECTRON-RMSYNC-LINK-SAFE-108). The test
+  // above is the safety claim; this one only records what each runtime's own rm does, so a change in
+  // either runtime shows here. Node removes a junction/symlink as a link; Electron's fs, the runtime
+  // the app runs on, empties the target.
+  const throughLink = !!process.versions.electron && process.platform === 'win32';
   const s = setup(t);
   const shared = s.target('shared');
   const scratch = path.join(s.base, 'agents', 'worker-1');
@@ -164,16 +275,16 @@ test('the worker scratch dir (rmSync recursive): a junction inside is removed as
   fs.symlinkSync(shared, path.join(scratch, 'node_modules'), 'junction');
   fs.rmSync(scratch, { recursive: true, force: true });
   assert.equal(fs.existsSync(scratch), false);
-  assert.equal(fs.existsSync(sentinel(shared)), true, 'THE TARGET SURVIVES');
+  assert.equal(fs.existsSync(sentinel(shared)), !throughLink, throughLink ? 'ELECTRON DELETES THROUGH THE JUNCTION' : 'THE TARGET SURVIVES');
 });
 
 test('worker scratch closes watched children before recursive removal', () => {
   const src = codeOnly(readSource('src/main/index.ts'));
   const close = src.indexOf("hive.closeOutboxWatcher(join(dir, 'outbox'))");
   const reader = src.indexOf('readerWatchers.stop(workerId)');
-  const rm = src.indexOf('rmSync(dir, { recursive: true, force: true })');
-  assert.ok(close >= 0 && close < rm, 'outbox watcher closes before rmSync');
-  assert.ok(reader >= 0 && reader < rm, 'reader watcher stops before rmSync');
+  const rm = src.indexOf('await removePathLinkSafe(dir)');
+  assert.ok(close >= 0 && close < rm, 'outbox watcher closes before the removal');
+  assert.ok(reader >= 0 && reader < rm, 'reader watcher stops before the removal');
 });
 
 test('wiring: every removeWorktree caller in index.ts logs a worktree-remove-refused row on a refusal', () => {

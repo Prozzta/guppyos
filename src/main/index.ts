@@ -4,6 +4,7 @@ import { runQuitSteps, type QuitReport } from './quitTeardown';
 import { copyClipboardText, readClipboardPng, readClipboardText } from './clipboard';
 import { NativeMemoryWiring, toUnpacked } from './nativeMemory/mainWiring';
 import { ClaimStore, CLAIMS_CHECKPOINT_FILE } from './claims/store';
+import { RekeyCommand, rekeyCommandFor } from './claims/rekeyCommand';
 import { SearchResultLog } from './claims/searchLog';
 import { collectNoteCandidates, embedViaWorker, HiveCorpus, ledgerCandidateDeps, makeLocalScorer, type CandidateResult } from './claims/candidates';
 import { FileHeadAnchorStore, FileLedgerKeyRecord, HEAD_ANCHOR_FILE, KEY_RECORD_FILE, MAC_KEY_FILE, SafeStorageKeyProvider } from './claims/keyProvider';
@@ -24,6 +25,7 @@ import { ClaimsBootstrap, loadBootstrapMarker, saveBootstrapMarker } from './cla
 import { DerivedLive } from './claims/derivedLive';
 import { deriveOnce } from './claims/derivedWriter';
 import { startAfterMailCardCatchUp, startupMailCardCatchUp } from './mailCards';
+import { closeWrites, enableWriteBehind, joinOnSettle, settleWrites } from './writeBehind';
 import { enableLedgerAgent, enableLedgerDefault, floorRepo, seedFloorSources } from './claims/floorSeed';
 import { makeW6Append } from './claims/w6Append';
 import { memoryMdReplaced, READER_WATCH_SYNC_MS, ReaderWatchers } from './claims/readerWatch';
@@ -33,7 +35,9 @@ import { enqueueR5AfterIndex, reconcileQueueForHive, ReconcileApi, shouldRunR5 }
 import { createClaimDelivery, WORKING_SET_MAX_CHARS, type TaskRow } from './claims/delivery';
 import { reconcileApiForHive as createReconcileApiForHive, refreshReconcileQueueForHive, type ReconcileHiveDeps } from './claims/reconcileHive';
 import { WordPieceTokenizer, wordPieceConfigFromTokenizerJson } from './nativeMemory/wordpiece';
-import { readSourcesConfig } from './nativeMemory/sources';
+import { SourcesConfigCache } from './nativeMemory/sourcesCache';
+import { cardBadgesFromFleet } from './cardBadges';
+import { readFileTracked } from './atomicJson';
 import { DEFAULT_KEY_REGISTRY, loadRegistry, loadRegistryShared } from './claims/registry';
 import { CLAIM_LEDGER_CLAMP_ROW, CLAIMS_ALERT_KEY_MISSING, DERIVED_AGENT_ID, effectiveLevel, IMPLEMENTED_LEVEL, manifestEntry, type DeriveFn, type LedgerLevel, type ReadResult, type ReconcileItem, type UsageRec } from '../shared/claims';
 import { CodexVersionLog, codexNoDaemonGate, readCodexVersion } from './codexCli';
@@ -83,7 +87,7 @@ import { TrayModeController } from './trayMode';
 import { ProviderModelStore, defaultAdapters } from './providerModels';
 import {
   readConfig, readConfigForWrite, writeConfig, pruneRetiredConfigKeys, setAgentTokenCap, registerRepo, unregisterRepo, patchMission, setProjectThemeForHome, resolveProjectThemeForHome, setAgentUsageDisplay, setCapacityDisplayThreshold, setGraphicsMode, resetConfig, ensureHarnessHome, homeHasNoProject, ensureClaudePermissionsAccepted,
-  modelForHiveSpawn, takeClearedDefaultModel, configIntegrityIssue, OPS_STANDUP_MISSION, HEARTBEAT_MISSION, COMPACT_MAINTENANCE_MISSION, type HarnessConfig, type ScheduledMission
+  modelForHiveSpawn, takeClearedDefaultModel, configIntegrityIssueAsync, OPS_STANDUP_MISSION, HEARTBEAT_MISSION, COMPACT_MAINTENANCE_MISSION, type HarnessConfig, type ScheduledMission
 } from './config';
 import { effectiveModel, modelFlagValue, resolveSpawnArgs } from '../shared/modelPin';
 import { AUTO_COMPACT_WINDOW_ENV, autoCompactWindowFor, autoCompactWindowIgnored } from '../shared/autoCompactWindow';
@@ -100,7 +104,7 @@ import { listDir, readFileText, readFileBinary, writeFileText, statAbs, expandTi
 import { SpawnedCwds } from './spawnedCwds';
 import { applyProjectHomeChange, isProjectThemeId, projectThemeHomeKey } from '../shared/projectTheme';
 import { resolveGodNameFromRegistry } from '../shared/godIdentity';
-import { normalizeWeekly, weeklyDelayMs } from '../shared/weeklySchedule';
+import { normalizeWeekly, weeklyDelayMs, weeklyTimerDue } from '../shared/weeklySchedule';
 import { isInputOrigin } from '../shared/inputOrigin';
 import { automaticDeliveryEligibility, isTerminalInputState } from '../shared/inputProvenance';
 import { isTerminalPromptState } from '../shared/promptState';
@@ -136,7 +140,9 @@ import { createTerminalMirror, mirrorParseMs } from './terminalMirror';
 import { MirrorCostGuard, calibrationSample, mirrorOffNotice, mirrorOffWords } from './mirrorCost';
 import { ShadowDiff } from './termShadow';
 import { createScreenGate, screenGateSourceOf } from './screenGate';
-import { HeavyJobLock, heavyLimit, heavySlotFreeNotice, heavyWaitLapsedNotice, heavyUnlimitedNotice, probeProcesses, processImage } from './heavyJob';
+import { HeavyJobLock, heavyLimit, heavySlotFreeNotice, heavySlotNamedNotice, heavyWaitLapsedNotice, heavyUnlimitedNotice, probeProcesses, processImage } from './heavyJob';
+import { ScratchDiskManager } from './scratchDisk';
+import { removePathLinkSafe } from './linkSafeRemove';
 import { HeavyJobs, approvesWithoutAsking, heavyCpuOptions } from './heavyCpu';
 import { tokenizeCommand } from '../shared/commandLine';
 import { heavyActivity, heavyFleetField, type HeavyLockView } from '../shared/activityView';
@@ -203,9 +209,13 @@ import { HeldInterferenceWatch, HELD_TICK_MS, heldWakesOf } from './heldInterfer
 import { findSilentTurns, type SilentTurnFacts } from './silentTurn';
 import { QuietRefusalWatch } from './quietRefusalWatch';
 import { RefusedSettleWatch } from './refusedSettleWatch';
+import { CodexPopupWatch, CODEX_POPUP_SETTLE_MS, gatePopupReading, type CodexPopupSource } from './codexPopupWatch';
+import { popupInReason } from '../shared/codexScreen';
 import type { SilentTurnView } from '../shared/agentBadges';
 import { CodexRolloutLifecycleSource, threadSettingsAppliedSince } from './codexRolloutLifecycle';
-import { CodexRolloutCapacitySource, codexUserMessageMatches } from './codexRolloutCapacity';
+import { CodexRolloutCapacitySource, codexUserMessageMatches, findNewestRollout } from './codexRolloutCapacity';
+import { CodexCapacityFollower } from './codexCapacityFollower';
+import { codexAccountScope } from './capacityScope';
 import { BootHookClock, startupSettled } from './bootSubmitEvidence';
 import { AgentLivenessMonitor, type LivenessFacts } from './agentLiveness';
 import { CODEX_ROTATE_MAX_ROLLOUT_BYTES, decideAgyRotation, decideThreadRotation, findAgyConversation, findCachedCodexRollout, findCodexRollout, pruneCachedCodexRollouts, threadRotatedLogRow, type CodexRolloutCacheEntry } from './codexThreadRotation';
@@ -221,7 +231,7 @@ import { newBreadcrumbMemory, shouldLogBreadcrumb } from './wakeBreadcrumb';
 import { forgetWakeRows, newWakeRowState, planWakeRow, takeFolded } from './wakeRowPolicy';
 import { WakeTelemetry } from './wakeTelemetry';
 import { inboxWakeTextForProvider } from '../shared/hiveNudge';
-import { quietHolds, quietMailHoldMs, solicitedQuietMail } from '../shared/mailWakeClass';
+import { indexWakeLedgers, quietHolds, quietMailHoldMs, solicitedQuietMail, workingCards } from '../shared/mailWakeClass';
 import { mailNudgeMode, type MailNudgeMode } from './mailSurface';
 import { fetchHireManifest, readHireManifestFiles } from './hire';
 import { HIRE_LINK_SCHEMES, isHireLinkArg, parseHireDeepLink, type HireManifest } from '../shared/hire';
@@ -543,6 +553,13 @@ const pendingCodexLiveRotationDeadline = new Map<string, ReturnType<typeof setTi
 const liveSpawnOptions = new Map<string, { opts: AgentSpawnOptions; owner: Electron.WebContents | null }>();
 const liveRotationLast = new Map<string, string>();
 const liveCodexRollouts = new Map<string, CodexRolloutCacheEntry>();
+// LAG-SYNC-WRITES-107: the key registry, the mail ledgers and the mail-card index save off the main thread
+// in the app (a bare class in a test keeps its synchronous write). Quit, reset and a home change wait for
+// what is in flight (settleWrites; quit: closeWrites, which also lets no rename outlive the exit), then
+// flush synchronously.
+enableWriteBehind();
+/** How long quit, reset and a home change wait for writes in flight before they flush synchronously. */
+const WRITE_BEHIND_SETTLE_MS = 1_000;
 const hive = new HiveManager(
   () => readConfig().harnessHome,
   (channel, payload) => {
@@ -559,6 +576,9 @@ const hive = new HiveManager(
 );
 /** ZT-I3 §3.2-3.3: the board monitor (stale flags + the one explicit-archive auto-move). It
  *  re-runs on every applied ledger change, and on its own 60 s tick. */
+/** LAG-MAIN-SYNC-REMAINDER-108: memory-sources.json from memory (it was read from disk, on the main
+ *  thread, for every claim-level check). Main's own writers drop() it. */
+const sourcesConfig = new SourcesConfigCache();
 const boardMonitor = new BoardMonitor({
   hive,
   fleetSnapshot: () => hive.fleetSnapshotView(),
@@ -573,7 +593,7 @@ const boardMonitor = new BoardMonitor({
   // god only for a NEW decision item, batched).
   onFlags: () => {
     boardStatus.request();
-    try { floorDigest.run(); } catch (e) { console.error('[floor-digest]', e); }
+    void floorDigest.run().catch((e) => { console.error('[floor-digest]', e); });
   }
 });
 /** ZT-I3 §3.5: hive/board-status.md, rendered (never hand-kept). */
@@ -596,6 +616,29 @@ const refusedLive = {
   pending: (agentId: string) => mailPendingIds(agentId).length,
   incarnation: (agentId: string) => { const p = ptyForAgent(agentId); return p ? ptyManager.incarnation(p) : undefined; }
 };
+/** WAKE-CODEX-MODAL-PROMPT-BLOCKS-108: the Codex popup on each agent's screen, as the startup
+ *  reading and the screen gate read it. It feeds liveness and the digest (a decision for god that
+ *  names the popup). Observation only: nothing here types into a terminal or answers a popup. */
+const codexPopups = new CodexPopupWatch((row) => { try { hive.appendLog(row); } catch { /* logging only */ } });
+/** A sighting ends at read time once the PTY is another incarnation or a hook has arrived since. */
+const popupLive = {
+  incarnation: (agentId: string) => { const p = ptyForAgent(agentId); return p ? ptyManager.incarnation(p) : undefined; },
+  lastHookAt: (agentId: string) => workerWake.livenessFacts(agentId).lastHookAt
+};
+/** One popup reading for the PTY's agent. A new popup re-samples liveness at once and asks for one
+ *  digest run just after the settle time, so god hears of it then, not at the next 5-minute beat. */
+function noteCodexPopup(ptyId: string, incarnation: unknown, text: string | null, source: CodexPopupSource): void {
+  try {
+    const agentId = ptyToAgent.get(ptyId);
+    if (!agentId) return;
+    const edge = codexPopups.note(agentId, typeof incarnation === 'number' ? incarnation : null, text, source, Date.now());
+    if (!edge) return;
+    sampleLiveness(agentId);
+    if (edge !== 'raised') return;
+    const t = setTimeout(() => { void floorDigest.run().catch((e) => { console.error('[floor-digest]', e); }); }, CODEX_POPUP_SETTLE_MS + 1_000);
+    t.unref?.();
+  } catch { /* diagnostics never decide */ }
+}
 /** MIRROR-STARTUP-196: the armed mirror cost guard (null before arming, or with the mirror off by
  *  config). Declared before the digest, which reads it. */
 let mirrorGuard: MirrorCostGuard | null = null;
@@ -603,6 +646,8 @@ let mirrorGuard: MirrorCostGuard | null = null;
 let messageBox: MessageBox | null = null;
 /** GTC M4: the wake sender (built with the message box below); null only during module start-up. */
 let wakeSender: WakeSender | null = null;
+// Assigned once managed scratch is constructed below; keeps the digest's timer read-only.
+let scratchDiskUsageForDigest: () => { bytes: number; measuredAt: number } | null = () => null;
 /** ZT-I4: the floor digest (hive/floor-digest.md) and the decision-only wake of god. */
 const floorDigest = new FloorDigest({
   root: () => hive.root(),
@@ -618,10 +663,13 @@ const floorDigest = new FloorDigest({
   quietStalls: () => quietRefusals.stalls().map((q) => ({ ...q, name: agentDisplayName(q.agentId) })),
   wakeStalls: () => wakeStalls.stalls().map((s) => ({ ...s, name: agentDisplayName(s.agentId) })),
   refusedSettles: () => refusedSettles.stalls(refusedLive).map((s) => ({ ...s, name: agentDisplayName(s.agentId) })),
+  // WAKE-CODEX-MODAL-PROMPT-BLOCKS-108: a Codex popup that has stayed up, named for god.
+  codexPopups: () => codexPopups.popups(Date.now(), popupLive).map((p) => ({ agentId: p.agentId, name: agentDisplayName(p.agentId), incarnation: p.incarnation, text: p.text, since: p.since })),
   // GTC M3: the Human's message-box items that need a look (never retried by the box).
   messageBox: () => (messageBox?.attentionItems() ?? []).map((m) => ({ ...m, name: agentDisplayName(m.agentId) })),
   // RULE-FIX-HOOK-NO-MODEL: model-invoking hooks in files Guppy does not own (warn only).
   modelHooks: () => hive.modelHookWarnings(),
+  scratchDisk: () => scratchDiskUsageForDigest(),
   // SCREEN-GUARD-ALERT-FLOOR-193: every live agent's pending mail, less the quiet mail still inside
   // its hold, then the stall. Deliberate is LIVE state only (paused/halted/auto-delivery paused, a
   // HITL prompt inside its re-arm window), never a past refusal's reason (Jim MUST 1).
@@ -722,6 +770,8 @@ telemetry.onApiError((agentId) => breaker.recordError(agentId));
 // Shared roster on disk — created early so HookServer can re-read standing goals
 // on every UserPromptSubmit (Edit Agent saves land here via persistAgents).
 const roster = new RosterStore(() => readConfig().harnessHome);
+// LAG-MAIN-PERSIST-OFFMAIN: the roster's async writes join the one bounded settle (quit, reset, home change).
+joinOnSettle(() => roster.settleAsyncWrite());
 function standingGoalFromRoster(agentId: string): string | null {
   const snap = roster.read();
   if (!snap || !Array.isArray(snap.agents)) return null;
@@ -741,6 +791,20 @@ function standingGoalFromRoster(agentId: string): string | null {
 const workerWake = new WorkerWakeWatchdog();
 // FALSEACTIVE-STALL-2 (B1): Codex's own turn boundaries, read from a bounded rollout tail.
 const codexLifecycle = new CodexRolloutLifecycleSource();
+// QUOTA-BACKOFF (A11): the beat's Codex capacity follower (async fs; reads only appended bytes).
+const codexCapacityFollower = new CodexCapacityFollower({
+  scopeOf: (home) => codexAccountScope(home),
+  findRollout: (home, sessionId) => findNewestRollout(home, sessionId),
+  stat: async (file) => { const st = await fsModule.promises.stat(file); return { size: st.size, mtimeMs: st.mtimeMs }; },
+  read: async (file, position, length) => {
+    const h = await fsModule.promises.open(file, 'r');
+    try {
+      const buf = Buffer.alloc(length);
+      const { bytesRead } = await h.read(buf, 0, length, position);
+      return buf.subarray(0, bytesRead);
+    } finally { await h.close(); }
+  }
+});
 // A separate bounded-reader cache: hooks and telemetry may have consumed their own changed
 // read, while the submit owner needs to see this PTY's next user_message independently.
 const codexWakeEvidence = new CodexRolloutCapacitySource();
@@ -802,7 +866,9 @@ function livenessFactsFor(agentId: string): LivenessFacts | null {
     wake,
     control: { paused: snap.paused, halted: snap.halted, autoDeliveryPaused: snap.autoDeliveryPaused },
     mailWaiting,
-    ...(rollout !== undefined ? { rollout } : {})
+    ...(rollout !== undefined ? { rollout } : {}),
+    // WAKE-CODEX-MODAL-PROMPT-BLOCKS-108: a popup read on this incarnation and not answered since.
+    ...(ptyId && pf && codexPopups.current(agentId, Date.now(), popupLive) ? { screenPopup: true } : {})
   };
 }
 const agentLiveness = new AgentLivenessMonitor({
@@ -1035,6 +1101,10 @@ function noteScreenGuard(r: ScreenGuardRecord): void {
     // admission lifts the hold and its notice.
     screenGuardNotices.reading(r.agentId, r.ok, r.reason, r.admissionClass === 'CAPACITY_GATED', Date.now());
   } catch { /* diagnostics never decide */ }
+  // WAKE-CODEX-MODAL-PROMPT-BLOCKS-108: the gate read a popup, or admitted (so none is up). Any
+  // other refusal says nothing about a popup and changes nothing.
+  const popup = gatePopupReading(r.ok, r.ok ? null : popupInReason(r.reason));
+  if (popup !== undefined) noteCodexPopup(r.ptyId, r.incarnation, popup, 'gate');
 }
 const automaticSubmit = new AutomaticSubmitOwner(buildOwnerDeps({
   pty: ptyManager,
@@ -1067,6 +1137,8 @@ const automaticSubmit = new AutomaticSubmitOwner(buildOwnerDeps({
       });
     } catch { /* diagnostics never decide */ }
   },
+  // WAKE-CODEX-MODAL-PROMPT-BLOCKS-108: what each Codex startup reading saw of a popup.
+  onStartupPopup: (r) => noteCodexPopup(r.ptyId, r.incarnation, r.popup, 'startup'),
   // DWIGHT-HELD-INTERFERED fix 4: every INTERFERED hold, with the last screen facts seen.
   onInterfered: (r) => {
     try {
@@ -1182,6 +1254,22 @@ inboxWake = new InboxWakeBridge({
     const home = hive.codexHomeFor(agentId);
     return home ? codexLifecycle.probe(home, hive.lastSession(agentId)) : undefined;
   },
+  // QUOTA-BACKOFF (A11): a Codex turn refused for usage sends no Stop, so its capacity reading
+  // (and the usage_limit_exceeded completion) is followed on the beat: async, appended bytes only.
+  codexCapacityPoll: (agentId) => {
+    const home = hive.codexHomeFor(agentId);
+    if (!home) return;
+    void codexCapacityFollower.poll(home, { sessionId: hive.lastSession(agentId) ?? undefined }).then((obs) => {
+      if (!obs) return;
+      providerCapacity.ingest(agentId, obs);
+      capacityStore.scheduleSave();
+    }, () => { /* best effort: the hook path still reads it */ });
+  },
+  // QUOTA-BACKOFF (A11): a provider-refused (LIMITED) pool lets the rollout close the turn.
+  capacityRefused: (agentId) => {
+    const key = providerCapacity.poolKeyOf(agentId);
+    return !!key && providerCapacity.tracker.pool(key)?.state === 'LIMITED';
+  },
   // CODEX-FALSEACTIVE-153: the providers whose own turn start reaches main (Claude and Codex
   // UserPromptSubmit, Codex task_started, AGY PreInvocation). Only for these is a COMMITTED
   // wake provisional until confirmed; any other provider keeps "active until Stop".
@@ -1221,7 +1309,11 @@ inboxWake = new InboxWakeBridge({
       // Jim B1 + QUIET-HOLD-ACT-ONLY (1.1.98): solicited mail wakes (solicitedQuietMail): a reply
       // to anything this agent sent, a Human relay or hold broadcast, or an inform on a card or
       // thread with an open ask between the two. The asks it sent sit in the RECEIVERS' ledgers.
-      const ledgers = { entries: (holder: string) => Object.values(hive.mail.ledger(holder).entries) };
+      // LAG-QUIET-PENDING-108: one index for the pass. Each holder's ledger is read (an existsSync
+      // of its inbox) and walked once, however many pending ids ask about it.
+      // FLOOR-INBOX-HOLD-DELAYS-BENCH-GO (1.1.108): rule (d) reads the board (tasks.json, the cached
+      // read): mail naming a card this agent is doing wakes it, with no ask between the two.
+      const ledgers = indexWakeLedgers({ entries: (holder: string) => Object.values(hive.mail.ledger(holder).entries), working: (id: string) => workingCards((hive.tasks() as { tasks?: HiveTask[] }).tasks, id) });
       return quietHolds(ids.map((id) => entries[id]).filter((e) => !!e), hookServer.mailChannel(agentId).mode, holdMs, now,
         (e) => solicitedQuietMail(e, agentId, ledgers));
     }
@@ -1382,11 +1474,14 @@ const heavyLock = new HeavyJobLock({
   probe: probeProcesses,
   // HEAVY-LOCK-FALSE-NEGATIVES: a leasing suite runner's argv is judged in its own folder.
   classifyCtx: (cwd) => HookServer.heavyScriptCtx(cwd),
+  classifyRead: (run) => HookServer.heavyRead(run),
   log: (row) => { try { hive.appendLog(row); } catch { /* best effort */ } },
   // HEAVY-LOCK-OPAQUE-SCRIPT-196: is a test process the call's own node (its parent the call's shell)?
   parentImage: processImage,
   // HEAVY-HANDOFF-RACE (a): god may name the next holder (`heavy next`) without holding a slot.
   isGod: (agentId) => hive.isGod(agentId),
+  // FLOOR-INBOX-HOLD-DELAYS-BENCH-GO (1.1.108): an agent named next that never queued is told too.
+  notifyNamed: (agentId, until) => notifyHeavySlotNamed(agentId, until),
   // HEAVY-LOCK-SELF-WAIT: a queued agent is told when a slot is RESERVED for it, so it never polls.
   alive: (agentId) => [...ptyToAgent.values()].includes(agentId),
   notify: (agentId, kind, until) => notifyHeavySlotFree(agentId, kind, until),
@@ -1408,7 +1503,8 @@ const heavyJobs = new HeavyJobs({
   log: (row) => { try { hive.appendLog(row); } catch { /* best effort */ } },
   // HEAVY-LOCK-RELEASE-LAG-197: the job's own exit frees the slot (within about a second), not the
   // watcher's second clean scan 20-40 s later; the watcher stays as the fallback.
-  onJob: (e) => { if (e.state === 'held') heavyLock.noteJob(e.agentId, e.callId, e.job); else heavyLock.jobExited(e.agentId, e.callId, e.job); }
+  // HEAVY-LOCK-NOHUP-DRIVER-UNREGISTERED-108: a held job lost before its exit was seen falls back to the listing.
+  onJob: (e) => { if (e.state === 'held') heavyLock.noteJob(e.agentId, e.callId, e.job); else if (e.state === 'lost') heavyLock.jobLost(e.agentId, e.callId, e.job, e.why); else heavyLock.jobExited(e.agentId, e.callId, e.job); }
 });
 hookServer.setHeavyJobs(heavyJobs);
 /** Per hive agent: started with its provider's auto-approve flag (recorded at each spawn). */
@@ -1539,6 +1635,12 @@ function notifyHeavySlotFree(agentId: string, kind: string, until: number): void
   try { hive.send(n.message as Partial<HiveMessage>, n.from); } catch { /* best effort */ }
   try { control.steer(agentId, n.steer); } catch { /* best effort */ }
 }
+/** FLOOR-INBOX-HOLD-DELAYS-BENCH-GO (1.1.108): the same, for an agent named next that never queued. */
+function notifyHeavySlotNamed(agentId: string, until: number): void {
+  const n = heavySlotNamedNotice(agentId, until);
+  try { hive.send(n.message as Partial<HiveMessage>, n.from); } catch { /* best effort */ }
+  try { control.steer(agentId, n.steer); } catch { /* best effort */ }
+}
 function notifyHeavyUnlimited(agentId: string, kind: string): void {
   const n = heavyUnlimitedNotice(agentId, kind);
   try { hive.send(n.message as Partial<HiveMessage>, n.from); } catch { /* best effort */ }
@@ -1562,7 +1664,7 @@ hookServer.setCompactHealth(new CompactHealthWatch({
     return autoCompactWindowFor({ isGod: hive.isGod(agentId), autoCompactWindow: a.autoCompactWindow }, readConfig());
   },
   // READS-COMPACT-HEALTH: did this turn's open mail come back after the compaction?
-  mailStateOf: (agentId, id) => hive.mail?.ledger(agentId).entries[id] ?? null
+  mailStateOf: (agentId, id) => hive.mail?.entry(agentId, id) ?? null
 }));
 // ZT-I1-MAIL slice 3: the mail epochs and the wake coordinator, both ways.
 //  - N3: a UserPromptSubmit joins the live epoch only while the lifecycle is ACTIVE on a
@@ -1696,7 +1798,7 @@ derivedClaims = new DerivedLive({
 /** C4: the derived writer's repo now: the floor's, else config, else a seeded floor's project folder once it is git. */
 function derivedRepoNow(): string | null {
   const root = hive.root(); const cfg = readConfig();
-  return floorRepo(root ? readSourcesConfig(root) : null, cfg.derivedClaimsRepo, cfg.registeredRepos?.[0] ?? null);
+  return floorRepo(root ? sourcesConfig.get(root) : null, cfg.derivedClaimsRepo, cfg.registeredRepos?.[0] ?? null);
 }
 /** CLAIMS-90 M5: the ledgers an agent writes. The derived ledger is indexed, anchored and rekeyed like
  *  any (claimLedgerAgents), but it has no memory.md to import or watch, no export and no R5 queue. */
@@ -1757,7 +1859,7 @@ function claimLevel(agentId: string): LedgerLevel {
   // W3: the per-agent manifest entry (memory-sources.json `ledger`) narrows the setting, as the
   // worker's discovery does: main and the worker compute the same effective level.
   const root = hive.root();
-  const floor = root ? readSourcesConfig(root) : null;
+  const floor = root ? sourcesConfig.get(root) : null;
   const agentEntry = floor ? manifestEntry(floor.ledger, agentId, floor.ledgerDefault) : undefined;
   const e = effectiveLevel(saved, agentEntry);
   const clampKey = `${String(saved)}|${String(agentEntry)}`;
@@ -1773,6 +1875,7 @@ hive.setClaimLedgerLevelProvider(claimLevel);
 hive.setNewHiveSeed((root) => {
   const project = readConfig().registeredRepos?.[0] ?? null;
   const wrote = seedFloorSources(root, project);
+  sourcesConfig.drop();
   hive.appendLog({ kind: 'claims-floor-seeded', wrote });
 });
 function claimsEndpoint(): ClaimsEndpointDeps | null {
@@ -1820,8 +1923,13 @@ function claimsEndpoint(): ClaimsEndpointDeps | null {
           });
         },
         alert: (row) => {
-          const what = row.kind === CLAIMS_ALERT_KEY_MISSING
-            ? 'The claim ledger key is missing or cannot be decrypted: every claim ledger is read-only. Recovery is the Human rekey in Settings; nothing is fixed automatically.'
+          // Jim SHOULD 1: an unreadable key file carries its own path and recovery (store.ts
+          // unreadableKeyRecovery); the generic text below is for a missing key.
+          const what = row.kind === CLAIMS_ALERT_KEY_MISSING && typeof row.recovery === 'string'
+            ? row.recovery
+            : row.kind === CLAIMS_ALERT_KEY_MISSING
+            // CLAIMS-REKEY-ENTRYPOINT-108: name the exact command that runs the rekey, with this floor's folder in it.
+            ? `The claim ledger key is missing or cannot be decrypted: every claim ledger is read-only. Nothing is fixed automatically. Recovery is a rekey of this floor, which only the Human can approve: god runs \`${rekeyCommandFor(root)}\` and the Human confirms it in the Guppy window. The rekey writes one rekey line on each ledger; records before that line are accepted on their prev chain only.`
             : `${String(row.agentId)}'s claim ledger failed verification (${String(row.reason)} at ${String(row.brokenAt)}) and is read-only. Nothing was repaired; the Human decides.`;
           hive.send({ to: 'god', act: 'inform', wake: 'now', subject: `Claim ledger alert: ${String(row.kind)}`, body: `${what}\nFor god and the Human.` }, 'claims');
         },
@@ -1922,7 +2030,7 @@ const CLAIMS_IMPORT_WAIT_MS = 120_000;
 let claimsImport: { root: string; ready: Promise<void> } | null = null;
 /** The agents that may be above off: the registry plus the memory-sources.json `ledger` (S0 and mid-run). */
 function claimImportCandidates(root: string): string[] {
-  return [...Object.keys(hive.registry().agents), ...Object.keys(readSourcesConfig(root).ledger ?? {})];
+  return [...Object.keys(hive.registry().agents), ...Object.keys(sourcesConfig.get(root).ledger ?? {})];
 }
 function claimsImportReady(): Promise<void> {
   const root = hive.root(); const ep = claimsEndpoint();
@@ -1994,7 +2102,7 @@ const ledgerUi = createLedgerUi({
   level: (agentId) => claimLevel(agentId),
   savedLevel: () => readConfig().claimLedger,
   floor: () => {
-    const root = hive.root(); const f = root ? readSourcesConfig(root) : null;
+    const root = hive.root(); const f = root ? sourcesConfig.get(root) : null;
     return { ledgerDefault: f?.ledgerDefault, derivedRepo: derivedRepoNow() };
   },
   saveLevel: (level) => { writeConfig({ claimLedger: level }); },
@@ -2171,7 +2279,7 @@ hookServer.setLedgerHandler((agentId, body) => ledgerQueue(agentId, () => {
   return applyLedgerOp(body, {
     agentId,
     agentDir,
-    isRecipient: (to) => to === 'god' || to === 'broadcast' || !!hive.registry().agents[to],
+    isRecipient: (to) => hive.isRecipient(to),
     readTasks: () => {
       const t = hive.allTasks().tasks;
       return Array.isArray(t) ? (t as HiveTask[]) : [];
@@ -2186,6 +2294,34 @@ hookServer.setLedgerHandler((agentId, body) => ledgerQueue(agentId, () => {
     closeAsk: (id, by, reason) => hive.closeAsk(agentId, id, by, reason)
   });
 }));
+// SCRATCH-DISK-REAP-108: only the broker-authenticated agent identity reaches the
+// manager; an argv cannot nominate an owner or another agent's root.
+const scratchDisk = new ScratchDiskManager(
+  () => hive.root(),
+  (card) => {
+    const tasks = hive.allTasks().tasks;
+    return Array.isArray(tasks) && tasks.some((t) => !!t && typeof t === 'object' && (t as { id?: unknown }).id === card && (t as { status?: unknown }).status === 'done');
+  },
+  probeProcesses,
+  (owner, card, path, reason) => hive.send({ to: owner, act: 'inform', subject: `Scratch retained: ${reason}`, body: `${path} was not reaped for ${card}: ${reason}. Push/clean it, then run scratch reap.` }, 'scratch-reaper')
+);
+scratchDiskUsageForDigest = () => scratchDisk.diskUsage();
+hookServer.setScratchHandler((agentId, body) => scratchDisk.command(agentId, body));
+let scratchReaperTimer: ReturnType<typeof setInterval> | null = null;
+function startScratchReaper(): void {
+  if (scratchReaperTimer) return;
+  const run = (): void => {
+    void scratchDisk.sweep().catch((e) => console.error('[scratch-reaper]', e));
+    void scratchDisk.refreshDiskUsage().catch((e) => console.error('[scratch-disk]', e));
+  };
+  run();
+  scratchReaperTimer = setInterval(run, 20 * 60_000);
+  scratchReaperTimer.unref?.();
+}
+function stopScratchReaper(): void {
+  if (scratchReaperTimer) clearInterval(scratchReaperTimer);
+  scratchReaperTimer = null;
+}
 // ZT-I2-CONDENSE (replaces the hidden Haiku condense): at each turn end, through the same per-agent
 // queue as the ledger, so a ledger memory note and the rollover never interleave.
 hookServer.setMemoryUpkeepListener((agentId) => { void ledgerQueue(agentId, () => hive.rolloverMemoryAtStop(agentId)); });
@@ -2208,6 +2344,7 @@ function ledgerMemoryClaim(agentId: string): LedgerDeps['memoryClaim'] {
 /** READS-181 A: the `ledger` command's script, shipped like memory-cli.cjs (extraResources). */
 const HEAVY_PRELOAD = join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'resources'), 'heavy-preload.cjs');
 const LEDGER_CLI = join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'resources'), 'ledger-cli.cjs');
+const SCRATCH_CLI = join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'resources'), 'scratch-cli.cjs');
 const CLAIMS_CLI = join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'resources'), 'claims-cli.cjs');
 // HEAVY-LOCK-RESERVATION-RELEASE: the `heavy` command (status; give up a reserved slot), shipped the same way.
 const HEAVY_CLI = join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'resources'), 'heavy-cli.cjs');
@@ -2250,8 +2387,8 @@ function claimsBootstrapFor(root: string, store: ClaimStore): ClaimsBootstrap {
     now: () => Date.now(),
     activeAgents: () => Object.entries(hive.registry().agents).filter(([, a]) => a.archived !== true).map(([id]) => id),
     isIdle: (agentId, requester) => agentId === requester || workerWake.state(agentId).lifecycle === 'idle',
-    promote: (agentId) => { enableLedgerAgent(root, agentId); },
-    seedDefault: () => { enableLedgerDefault(root); },
+    promote: (agentId) => { enableLedgerAgent(root, agentId); sourcesConfig.drop(); },
+    seedDefault: () => { enableLedgerDefault(root); sourcesConfig.drop(); },
     importOne: async (agentId) => {
       const report = await shadowImport({ hiveRoot: root, append: makeW6Append(store), read: (a) => store.readLedger(a), log: (row) => hive.appendLog(row) }, agentId, { settle: true });
       return { refused: report.refused.map((r) => `${r.file}:${r.line}`) };
@@ -2285,11 +2422,38 @@ function claimsBootstrapStatus(): { ok: boolean; line: string; state: ReturnType
   const job = claimsBootstrapFor(root, ep.store);
   return { ok: true, line: job.isRunning() ? 'claims bootstrap is running' : 'claims bootstrap is idle', state: job.status() };
 }
+// CLAIMS-REKEY-ENTRYPOINT-108: `claims rekey --floor <hive folder>`, god's command. The only caller of
+// ClaimStore.rekey(); it runs on the Human's yes in this dialog and on nothing else.
+// One god check for the claims command: the handler's gate and the rekey command share it.
+const claimsCallerIsGod = (agentId: string): boolean => hive.isGod(agentId);
+const rekeyCommand = new RekeyCommand({
+  isGod: claimsCallerIsGod,
+  floorRoot: () => hive.root(),
+  store: () => claimsEndpoint()?.store ?? null,
+  confirm: async (q, signal) => {
+    if (DEV_HIDDEN) return false;   // a hidden (harness) run never confirms a rekey
+    const win = BrowserWindow.getFocusedWindow() ?? mainWindow ?? [...allWindows][0];
+    // Cancel is the default button and the answer when the dialog is closed or its time runs out (signal).
+    const opts = { type: 'warning' as const, buttons: [q.ok, 'Cancel'], defaultId: 1, cancelId: 1, title: q.title, message: q.message, detail: q.detail, noLink: true, signal };
+    const shown = win && !win.isDestroyed() ? win : null;
+    // The Human must see it: a minimized window, or one behind the god terminal, would let the time run out.
+    // surfaceWindow is the one seam for the DEV_HIDDEN rule; nothing here shows a window directly.
+    try { surfaceWindow(shown, { show: true, restore: true, focus: true }); shown?.flashFrame(true); } catch { /* the dialog is still shown */ }
+    try {
+      const r = shown ? await dialog.showMessageBox(shown, opts) : await dialog.showMessageBox(opts);
+      return r.response === 0;
+    } finally {
+      if (shown && !shown.isDestroyed()) { try { shown.flashFrame(false); } catch { /* closed meanwhile */ } }
+    }
+  },
+  log: (row) => hive.appendLog(row),
+});
 hookServer.setClaimsHandler(async (agentId, body) => {
-  if (!hive.isGod(agentId)) return { status: 403, body: { ok: false, line: 'refused: claims bootstrap is god-only' } };
+  if (!claimsCallerIsGod(agentId)) return { status: 403, body: { ok: false, line: 'refused: the claims command is god-only' } };
   const action = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>).action : null;
   if (action === 'status') return { status: 200, body: claimsBootstrapStatus() };
-  if (action !== 'run') return { status: 400, body: { ok: false, line: 'refused: action must be run or status' } };
+  if (action === 'rekey') return rekeyCommand.handle(agentId, body);
+  if (action !== 'run') return { status: 400, body: { ok: false, line: 'refused: action must be run, status or rekey' } };
   const r = await runClaimsBootstrap(agentId);
   return { status: r.ok ? 200 : 409, body: r };
 });
@@ -2440,7 +2604,7 @@ async function armMirrorCostGuard(): Promise<void> {
 }
 /** An auto-off or a re-arm: god's digest is re-run now, and the banner polls hive:integrity. */
 function mirrorSurfaced(): void {
-  try { floorDigest.run(); } catch (e) { console.error('[floor-digest]', e); }
+  void floorDigest.run().catch((e) => { console.error('[floor-digest]', e); });
 }
 /** SHOULD 5: DECSET 2004 / alt screen / app-cursor per provider, read from the mirror 5 s and 30 s after
  *  every spawn (a resume is a spawn), so framing decisions rest on measured rows. */
@@ -2872,6 +3036,8 @@ function teardownPty(id: string, archiveReason: ArchiveReason = 'explicit'): voi
     if (![...ptyToAgent.values()].includes(agentId)) { try { hookServer.abortMailTurn(agentId, 'pty-exit'); } catch { /* best-effort */ } }
     // GTC M3: likewise the message box's session mark, pending confirm and waits.
     if (![...ptyToAgent.values()].includes(agentId)) { try { messageBox?.forget(agentId); } catch { /* best-effort */ } }
+    // WAKE-CODEX-MODAL-PROMPT-BLOCKS-108: a popup goes with the terminal it was on.
+    try { codexPopups.forget(agentId); } catch { /* best-effort */ }
     try { nativeMemory.agentExited(agentId); } catch { /* best-effort */ }
     // HEAVY-JOB-SERIALIZE: its jobs went with the PTY (unless another PTY of it is still alive).
     if (![...ptyToAgent.values()].includes(agentId)) { try { heavyLock.agentGone(agentId); } catch { /* best-effort */ } }
@@ -3002,7 +3168,7 @@ function workerScratchDir(workerId: string): string | null {
 /** Best-effort removal of a worker's scratch (hive agent) dir. Guarded to ONLY ever
  *  delete a path that resolves to exactly HIVE_ROOT/agents/<workerId> and never a
  *  still-live worker — so a crafted/mismatched id can't escape the agents root. */
-function removeWorkerScratch(workerId: string): void {
+async function removeWorkerScratch(workerId: string): Promise<void> {
   if (liveWorkers.has(workerId)) return; // never wipe a live worker's mailbox
   const dir = workerScratchDir(workerId);
   const root = hive.root();
@@ -3011,10 +3177,12 @@ function removeWorkerScratch(workerId: string): void {
   // Path-safety: the resolved dir must sit directly under agents/ with basename == id.
   if (resolve(dir) !== join(resolve(agentsRoot), basename(dir)) || basename(dir) !== workerId) return;
   // Electron 45 cannot recursively remove this parent while its child outbox is
-  // watched (ENOTEMPTY/EPERM), so close watchers before—not after—rmSync.
+  // watched (ENOTEMPTY/EPERM), so close watchers before, not after, the removal.
+  // ELECTRON-RMSYNC-LINK-SAFE-108: its recursive rmSync also deletes through a junction (an
+  // agent folder can hold a node_modules link), so links are removed as links.
   hive.closeOutboxWatcher(join(dir, 'outbox'));
   readerWatchers.stop(workerId);
-  try { rmSync(dir, { recursive: true, force: true }); }
+  try { await removePathLinkSafe(dir); }
   catch (e) { console.error('[worker] removeWorkerScratch failed:', e); }
 }
 // A natural PTY exit must run the same teardown as an explicit kill — EXCEPT when
@@ -3360,7 +3528,13 @@ function syncMissions(): void {
         const persisted = (readConfig().missions ?? []).find((x) => x.id === m.id)?.lastFiredAt ?? 0;
         const delay = weeklyDelayMs(weekly, now, justFired ? Math.max(persisted, now) : persisted);
         if (delay === null) return;
-        entry.timeout = setTimeout(() => { fire(); rearm(true); }, delay);
+        // A wake well before the wall-clock target (clock drift or a step over a
+        // days-long delay) re-arms instead of firing (weeklyTimerDue).
+        const target = now + delay;
+        entry.timeout = setTimeout(() => {
+          if (!weeklyTimerDue(target, Date.now())) { rearm(false); return; }
+          fire(); rearm(true);
+        }, delay);
       };
       rearm(false);
       missionTimers.set(m.id, entry);
@@ -3636,23 +3810,17 @@ function ensureDefaultMissions(): void {
 // ─── Coordination helpers. The heartbeat (Lane A #1) is retired: ZT-I4's floor digest
 // (floorDigest.ts) replaces its quiet/stuck heuristics and its re-engage message. ───
 
-/** Newest coordination time for one agent: its own outbox + outbox/.sent and memory.md mtimes,
+/** Newest coordination time for one agent: its own outbox + outbox/.sent and memory.md mtimes
+ *  (`fileTime`: read off the main thread by hive.coordinationFileTimes, LAG-NAMED-STALLS-RESIDUAL-108),
  *  plus its last ACTED mail transition from the ledger. Deliberately excludes PTY output, so
  *  "no-progress" means "not coordinating" even while the agent is busy printing tokens. Handling
  *  mail IS coordination (without it an inbox-ack turn reads as no-progress, issue #109's second
  *  trigger), but since 1.1.75 the HARNESS moves handled mail into inbox/.done, so neither the
  *  inbox nor the .done mtime is the agent's doing (ZT-I1-MAIL §11.8 #11): the ledger's `acted`
  *  transition is the signal. A delivery into the inbox is the sender's act, not this agent's. */
-function lastCoordinationAt(agentId: string): number {
-  const root = hive.root();
-  if (!root) return 0;
-  const times: number[] = [0, mailCoordinationAt(hive.mail, agentId)];
-  const pushMtime = (p: string): void => { try { times.push(statSync(p).mtimeMs); } catch { /* missing */ } };
-  const dir = join(root, 'agents', agentId);
-  pushMtime(join(dir, 'outbox'));
-  pushMtime(join(dir, 'outbox', '.sent'));
-  pushMtime(join(dir, 'memory.md'));
-  return Math.max(...times);
+function lastCoordinationAt(agentId: string, fileTime: number): number {
+  if (!hive.root()) return 0;
+  return Math.max(0, mailCoordinationAt(hive.mail, agentId), fileTime);
 }
 
 // MODEL-PINBACK user/auto: a live model switch counts as the user's only when HUMAN- or GOD-origin
@@ -3796,7 +3964,18 @@ function breakerToast(title: string, body: string): void {
  *  emit each BreakerState on control:breakerState (Seam 2), and enforce any
  *  escalation. God is in the LEDGER (cost visibility) but NOT the breaker inputs
  *  (the heartbeat manages god; we never auto-steer/kill the orchestrator). */
-function runBreakerBeat(progressWindowMs: number): void {
+let breakerBeatBusy = false;
+async function runBreakerBeat(progressWindowMs: number): Promise<void> {
+  if (!hive.enabled()) return;
+  // LAG-NAMED-STALLS-RESIDUAL-108: the agents' coordination files are stat'ed off the main thread
+  // first; everything after the await is the beat as it was. A beat still waiting when the next
+  // one fires is not doubled. An agent registered during the wait has no time yet: its breaker
+  // input starts at the next beat.
+  if (breakerBeatBusy) return;
+  breakerBeatBusy = true;
+  let fileTimes: Map<string, number>;
+  const asked = Object.entries(hive.registry().agents).filter(([, a]) => !a.archived && !a.isAssistant).map(([id]) => id);
+  try { fileTimes = await hive.coordinationFileTimes(asked); } finally { breakerBeatBusy = false; }
   if (!hive.enabled()) return;
   const reg = hive.registry();
   const now = Date.now();
@@ -3852,12 +4031,14 @@ function runBreakerBeat(progressWindowMs: number): void {
     // collector under this agent's id — an idle parent supervising a hard-
     // working background fleet is progressing, not wedged. Observed live: the
     // one residual no-progress false positive after the #109 fixes.
+    const fileTime = fileTimes.get(id);
+    if (fileTime === undefined) continue;
     const spans = telemetry.getSpans(id);
     const lastSpanAt = spans.length ? spans[spans.length - 1].ts : 0;
     inputs.push({
       agentId: id,
       sample,
-      progressing: now - lastCoordinationAt(id) < progressWindowMs || now - lastSpanAt < progressWindowMs
+      progressing: now - lastCoordinationAt(id, fileTime) < progressWindowMs || now - lastSpanAt < progressWindowMs
     });
   }
   for (const d of breaker.tick(inputs, now)) {
@@ -4466,7 +4647,7 @@ function notifyTriggerHistoryUpdated(): void {
  * written. The god routing is best-effort: the card already exists and is
  * pollable even if the send hiccups.
  */
-function dispatchWebhookWork(arg: {
+async function dispatchWebhookWork(arg: {
   taskId: string;
   title: string;
   message: string;
@@ -4474,7 +4655,7 @@ function dispatchWebhookWork(arg: {
   tokenHash?: string;
   /** 'webhook' | 'org' — only for the subject line and the god-facing note. */
   origin: 'webhook' | 'org';
-}): boolean {
+}): Promise<boolean> {
   try {
     const card: HiveTask = {
       id: arg.taskId,
@@ -4490,7 +4671,8 @@ function dispatchWebhookWork(arg: {
     // id, so a concurrent card writer (Slack, god, voice, another webhook) can't
     // have its card lost to our stale whole-ledger overwrite. (writeTasks(...existing)
     // recreated exactly that race.) A fresh taskId never collides, so this always adds.
-    hive.addTask(card, 'webhook');
+    // LAG-TASKS-WRITE-SYNC-READ-108: awaited, so a refused or failed write is reported, not routed.
+    if (!(await hive.addTask(card, 'webhook'))) throw new Error(`card ${arg.taskId} already exists`);
   } catch (e) {
     console.error('[webhook] could not create task card:', e instanceof Error ? e.message : e);
     return false;
@@ -4526,7 +4708,7 @@ function dispatchWebhookWork(arg: {
  * (the server hands over `{id,name}` only) and no credential is ever written to
  * the ledger.
  */
-function handleWebhookMessage(msg: WebhookInbound, endpoint: WebhookEndpointRef): WebhookDispatch | null {
+async function handleWebhookMessage(msg: WebhookInbound, endpoint: WebhookEndpointRef): Promise<WebhookDispatch | null> {
   // 192-bit unguessable token, returned once; only its hash is stored.
   const token = randomBytes(24).toString('hex');
   const tokenHash = hashWebhookToken(token);
@@ -4566,7 +4748,7 @@ function handleWebhookMessage(msg: WebhookInbound, endpoint: WebhookEndpointRef)
   }
 
   const taskId = `webhook-${randomBytes(8).toString('hex')}`;
-  if (!dispatchWebhookWork({ taskId, title, message: msg.message, tokenHash, origin: 'webhook' })) return null;
+  if (!(await dispatchWebhookWork({ taskId, title, message: msg.message, tokenHash, origin: 'webhook' }))) return null;
   appendTriggerHistory({ ...base, decision: 'auto-allowed', taskId });
   notifyTriggerHistoryUpdated();
   return { token, taskId, pending: false };
@@ -5564,6 +5746,8 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       // MUNDER_LEDGER_URL the Claude spawn sets; elsewhere it says it is unavailable).
       const ledgerDir = hive.writeLedgerCommand(LEDGER_CLI);
       if (ledgerDir) opts.pathPrepend = [...(opts.pathPrepend ?? []), ledgerDir];
+      const scratchDir = hive.writeScratchCommand(SCRATCH_CLI);
+      if (scratchDir) opts.pathPrepend = [...(opts.pathPrepend ?? []), scratchDir];
       // TASKS-JSON-SPLIT: tasks-all (pass-sweep, old cards), tasks-revive, tasks-unsplit on every hive agent's PATH.
       const tasksDir = hive.writeTasksCommands(TASKS_CLI);
       if (tasksDir) opts.pathPrepend = [...(opts.pathPrepend ?? []), tasksDir];
@@ -6371,7 +6555,9 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
   const oldIndex = nativeMemory.dbFile();
   const memoryStopped = nativeMemory.shutdown().catch(() => undefined);
   // Close the hive's kept-open log and ledger before the copy (and the relaunch).
+  await settleWrites(WRITE_BEHIND_SETTLE_MS);   // LAG-SYNC-WRITES-107: no late write into the old home
   try { hive.dispose(); } catch (e) { console.error('[changeHome] hive.dispose:', e); }
+  await hive.drainReads();   // MAIL-EPOCHS-TEARDOWN-RACE-108: no read of ours is open during the copy
 
   await memoryStopped;
 
@@ -6392,6 +6578,7 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
     } catch (e) {
       // Copy failed: recover IN PLACE against the unchanged old home (config never
       // repointed) so the user loses nothing, and surface the error — no relaunch.
+      hive.reopen();
       bootstrapHiveServices();
       const cfg = readConfig();
       if (cfg.slackEnabled && cfg.slackSigningSecret) void startSlackServer();
@@ -6432,6 +6619,7 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
 // Jim INFO 1: this guards against renderer bugs and bad roots. It is NOT a boundary against a
 // compromised renderer, which can pty:spawn any command in any cwd (and that cwd is then known).
 const fsSpawnedCwds = new SpawnedCwds(() => join(app.getPath('userData'), 'fs-spawned-cwds.json'));
+joinOnSettle(() => fsSpawnedCwds.settle());
 const FS_ROOT_REFUSED = 'not an agent folder';
 function fsRootKnown(root: string): boolean {
   const known: string[] = fsSpawnedCwds.list();
@@ -6596,7 +6784,7 @@ ipcMain.on('roster:homeSync', (evt) => { evt.returnValue = readConfig().harnessH
 // ...and the cache it will not use, kept in this home's roster-backups/ before the renderer clears it.
 ipcMain.on('roster:backupForeignSync', (evt, snap: unknown) => { evt.returnValue = roster.backupSnapshot(snap, 'foreign-cache'); });
 ipcMain.handle('roster:read', () => roster.read());
-ipcMain.handle('roster:write', (_evt, snap: unknown) => roster.write(snap));
+ipcMain.handle('roster:write', (_evt, snap: unknown) => roster.writeAsync(snap));
 
 // ─── IPC: hive (multi-agent coordination) ───────────────────────────────────
 ipcMain.handle('hive:registry', () => hive.registry());
@@ -6624,7 +6812,7 @@ ipcMain.handle('hive:integrity', async () => {
   const issues = await hive.integrityIssuesAsync();
   return off ? [...issues, mirrorOffNotice(off, Date.now())] : issues;
 });
-ipcMain.handle('config:integrity', () => configIntegrityIssue());
+ipcMain.handle('config:integrity', () => configIntegrityIssueAsync());
 ipcMain.handle('hive:renameAgent', (_evt, id: unknown, name: unknown) => {
   if (typeof id !== 'string' || typeof name !== 'string') {
     return { ok: false, error: 'Invalid rename request' };
@@ -6647,27 +6835,15 @@ ipcMain.handle('hive:boardFlags', () => boardMonitor.flags());
 // messages waiting (fleet's inboxBacklog: mail not yet acted on, from the ledger).
 // ZT-I3/I4: the sidecar (status ages for the Kanban) and the floor digest text (Floor panel).
 ipcMain.handle('hive:taskMeta', () => hive.ledgerGuard.taskMeta().cards);
-ipcMain.handle('hive:floorDigest', () => {
+ipcMain.handle('hive:floorDigest', async () => {
   const root = hive.root();
   if (!root) return '';
-  try { return readFileSync(join(root, FLOOR_DIGEST_FILE), 'utf8'); } catch { return ''; }
+  try { return await readFileTracked(join(root, FLOOR_DIGEST_FILE), 'utf8'); } catch { return ''; }
 });
-ipcMain.handle('hive:cardBadges', () => {
-  const inboxBacklog: Record<string, number> = {};
-  const inboxHeld: Record<string, number> = {};
-  const heldUntil: Record<string, number> = {};
-  try {
-    for (const [id, a] of Object.entries(hive.registry().agents)) if (!a.archived) {
-      const mail = fleetMail(id);
-      inboxBacklog[id] = mail.inboxBacklog;
-      if (mail.inboxHeld && mail.heldUntil) { inboxHeld[id] = mail.inboxHeld; heldUntil[id] = mail.heldUntil; }
-    }
-  } catch { /* hive unavailable: no mail badges */ }
-  let silentTurns: Record<string, SilentTurnView> = {};
-  try { silentTurns = silentTurnsById(Date.now()); } catch { /* no silent badges */ }
-  return { flags: boardMonitor.flags(), inboxBacklog, inboxHeld, heldUntil, silentTurns };
-});
-ipcMain.handle('hive:log', (_evt, n: unknown) => hive.logTail(typeof n === 'number' ? n : 200));
+// LAG-MAIN-SYNC-REMAINDER-108: from the fleet snapshot main keeps (cardBadges.ts): the 8 s beat
+// already computed each agent's mail fields and silent turn, so this poll touches no file.
+ipcMain.handle('hive:cardBadges', () => cardBadgesFromFleet(hive.fleetSnapshotView(), boardMonitor.flags()));
+ipcMain.handle('hive:log', (_evt, n: unknown) => hive.logTailAsync(typeof n === 'number' ? n : 200));
 ipcMain.handle('hive:memory', (_evt, id: unknown) => (typeof id === 'string' ? hive.memory(id) : ''));
 // ZT-I1-MAIL §11.8 #15: the Threads panel reads inbox/ AND inbox/.done/ with the ledger state as a
 // column, so the view does not empty when the harness archives at Stop.
@@ -6687,7 +6863,8 @@ ipcMain.handle('hive:mailPending', (_evt, id: unknown) => (typeof id === 'string
 ipcMain.handle('hive:mailObligations', async () => {
   if (!hive.enabled()) return { agents: [], undelivered: null };
   let agents: ReturnType<typeof hive.mailObligations> = [];
-  try { agents = hive.mailObligations(); } catch { /* ledger trouble: the banner says so */ }
+  // LAG-SYNC-IO-107: async, so the poll runs no synchronous fs on the main thread.
+  try { agents = await hive.mailObligationsAsync(); } catch { /* ledger trouble: the banner says so */ }
   let undelivered: Awaited<ReturnType<typeof hive.undeliveredReportAsync>> = null;
   try { undelivered = await hive.undeliveredReportAsync(); } catch { /* no report */ }
   return { agents, undelivered };
@@ -6732,27 +6909,27 @@ ipcMain.handle('hive:send', (_evt, partial: Partial<HiveMessage>, from: unknown)
   const msg = hive.send(partial ?? {}, typeof from === 'string' ? from : 'system');
   return { ok: true, message: msg };
 });
-ipcMain.handle('hive:addTask', (_evt, task: unknown) => {
+ipcMain.handle('hive:addTask', async (_evt, task: unknown) => {
   if (!task || typeof task !== 'object' || Array.isArray(task)
     || typeof (task as { id?: unknown }).id !== 'string') {
     return { ok: false, error: 'invalid task' };
   }
   if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
-  try { return { ok: hive.addTask(task as HiveTask) }; }
+  try { return { ok: await hive.addTask(task as HiveTask) }; }
   catch (e) { return { ok: false, error: e instanceof Error ? e.message : String(e) }; }
 });
-ipcMain.handle('hive:patchTask', (_evt, id: unknown, patch: unknown) => {
+ipcMain.handle('hive:patchTask', async (_evt, id: unknown, patch: unknown) => {
   if (typeof id !== 'string' || !id || !patch || typeof patch !== 'object' || Array.isArray(patch)) {
     return { ok: false, error: 'invalid task patch' };
   }
   if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
-  try { return { ok: hive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>) }; }
+  try { return { ok: await hive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>) }; }
   catch (e) { return { ok: false, error: e instanceof Error ? e.message : String(e) }; }
 });
-ipcMain.handle('hive:deleteTask', (_evt, id: unknown) => {
+ipcMain.handle('hive:deleteTask', async (_evt, id: unknown) => {
   if (typeof id !== 'string' || !id) return { ok: false, error: 'invalid task id' };
   if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
-  try { return { ok: hive.deleteTask(id) }; }
+  try { return { ok: await hive.deleteTask(id) }; }
   catch (e) { return { ok: false, error: e instanceof Error ? e.message : String(e) }; }
 });
 ipcMain.handle('hive:setArchived', (_evt, id: unknown, archived: unknown) => {
@@ -6924,8 +7101,11 @@ ipcMain.handle('kg:search', (_evt, query: unknown, limit: unknown) => {
 });
 ipcMain.handle('kg:get', (_evt, id: unknown) =>
   (typeof id === 'string' && id ? knowledge.get(id) : null));
-ipcMain.handle('kg:remove', (_evt, id: unknown) =>
-  ({ ok: typeof id === 'string' && id ? knowledge.remove(id) : false }));
+ipcMain.handle('kg:remove', (_evt, id: unknown) => {
+  // The remove refuses (throws) when the link-safe remover is unavailable: answer with the reason.
+  try { return { ok: typeof id === 'string' && id ? knowledge.remove(id) : false }; }
+  catch (e) { return { ok: false, error: (e as Error).message }; }
+});
 // Ingest one or more files from disk. Best-effort per file; returns per-file
 // results so the UI can report partial success.
 ipcMain.handle('kg:ingestFiles', async (_evt, payload: unknown) => {
@@ -7044,7 +7224,7 @@ function teardownAndQuit(): void {
   try { hive.stopLedgerGuard(); } catch (e) { console.error('[quit] stopLedgerGuard:', e); }
   try { readerWatchers.stopAll(); } catch (e) { console.error('[quit] stopReaderWatchers:', e); }
   try { boardMonitor.stop(); } catch (e) { console.error('[quit] boardMonitor.stop:', e); }
-  try { floorDigest.stop(); boardStatus.stop(); } catch (e) { console.error('[quit] floorDigest.stop:', e); }
+  try { floorDigest.stop(); boardStatus.stop(); stopScratchReaper(); } catch (e) { console.error('[quit] floorDigest.stop:', e); }
   try { hive.stopAgyStatusline(); } catch (e) { console.error('[quit] stopAgyStatusline:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[quit] hookServer.stop:', e); }
   try { telemetry.stop(); } catch (e) { console.error('[quit] telemetry.stop:', e); }
@@ -7131,7 +7311,7 @@ ipcMain.handle('app:resetAll', async () => {
   try { hive.stopLedgerGuard(); } catch (e) { console.error('[reset] stopLedgerGuard:', e); }
   try { readerWatchers.stopAll(); } catch (e) { console.error('[reset] stopReaderWatchers:', e); }
   try { boardMonitor.stop(); } catch (e) { console.error('[reset] boardMonitor.stop:', e); }
-  try { floorDigest.stop(); boardStatus.stop(); } catch (e) { console.error('[reset] floorDigest.stop:', e); }
+  try { floorDigest.stop(); boardStatus.stop(); stopScratchReaper(); } catch (e) { console.error('[reset] floorDigest.stop:', e); }
   try { hive.stopAgyStatusline(); } catch (e) { console.error('[reset] stopAgyStatusline:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[reset] hookServer.stop:', e); }
   try { telemetry.stop(); } catch (e) { console.error('[reset] telemetry.stop:', e); }
@@ -7145,7 +7325,10 @@ ipcMain.handle('app:resetAll', async () => {
   ptyManager.refuseNewSpawns('The app is resetting; agents cannot start now.');
   try { await ptyManager.killAllAsync(); } catch (e) { console.error('[reset] killAllAsync:', e); }
   // The hive's kept-open log and ledger: an open file makes the rm below fail (ENOTEMPTY).
+  await settleWrites(WRITE_BEHIND_SETTLE_MS);   // LAG-SYNC-WRITES-107: no late write into the erased hive
   try { hive.dispose(); } catch (e) { console.error('[reset] hive.dispose:', e); }
+  // MAIL-EPOCHS-TEARDOWN-RACE-108: an async read still open makes the delete below fail (ENOTEMPTY, Electron).
+  await hive.drainReads();
   // Erase the hive (Michael's + every agent's memory, inboxes, tasks, board,
   // git history) and the memory engine's index of it. Only harness-created data
   // is removed — never the user's whole harnessHome folder.
@@ -7153,7 +7336,8 @@ ipcMain.handle('app:resetAll', async () => {
   deleteMemoryIndex(memoryIndex);
   const hiveDir = hive.root();
   if (hiveDir) {
-    try { rmSync(hiveDir, { recursive: true, force: true }); }
+    // ELECTRON-RMSYNC-LINK-SAFE-108: links in the hive are removed as links, never through them.
+    try { await removePathLinkSafe(hiveDir); }
     catch (e) { console.error('[reset] rm', hiveDir, e); }
   }
   // The roster is the renderer's half of the same state, so it retires with the
@@ -7499,7 +7683,9 @@ function controlFactsOf(agentId: string) {
 /**
  * v1.1.45 unit #5 - the agent-card impact, from the SAME settled facts the snapshot above
  * reports. The pool is named with the strip's own label and nothing else is taken from
- * the pool: a label and the tracker state word, never a figure, a window or a reset.
+ * the pool: a label and the tracker state word, never a figure or a window. One exception
+ * (QUOTA-BACKOFF A11, god): a LIMITED pool names WHEN it resets, from the tracker's own
+ * limitedUntil, so the floor says "waiting until <reset>".
  */
 function agentImpactFor(
   autoDeliveryPaused: boolean,
@@ -7514,7 +7700,9 @@ function agentImpactFor(
     capacityHold: gate.holds,
     capacityEvidence: gate.evidence,
     poolState: pool?.state ?? null,
-    poolLabel: pool ? capacityStrip.labelOf(pool) : null
+    poolLabel: pool ? capacityStrip.labelOf(pool) : null,
+    resetAt: poolKey ? providerCapacity.tracker.limitedUntil(poolKey) : null,
+    now: Date.now()
   });
 }
 
@@ -7954,7 +8142,10 @@ ipcMain.handle('triggerHistory:clear', (_evt, arg: unknown) => {
  * decided, so a double-click (or two windows deciding at once) cannot dispatch
  * the same message twice.
  */
-ipcMain.handle('triggerHistory:decide', (_evt, arg: unknown) => {
+// LAG-TASKS-WRITE-SYNC-READ-108: the card write is awaited, so an id being approved is held here
+// until it settles; a second decide meanwhile is a no-op (the double-click guard stays whole).
+const triggerDeciding = new Set<string>();
+ipcMain.handle('triggerHistory:decide', async (_evt, arg: unknown) => {
   const p = (arg ?? {}) as { id?: unknown; decision?: unknown };
   const id = typeof p.id === 'string' ? p.id : '';
   const decision = p.decision === 'approved' ? 'approved' : p.decision === 'rejected' ? 'rejected' : null;
@@ -7972,7 +8163,12 @@ ipcMain.handle('triggerHistory:decide', (_evt, arg: unknown) => {
   const taskId = `webhook-${randomBytes(8).toString('hex')}`;
   const tokenHash = heldTokenHashFor(id);
   const title = entry.title ?? (entry.body.length > 80 ? `${entry.body.slice(0, 79)}…` : entry.body);
-  if (!dispatchWebhookWork({ taskId, title, message: entry.body, tokenHash, origin: entry.source })) {
+  if (triggerDeciding.has(id)) return entry;
+  triggerDeciding.add(id);
+  let dispatched: boolean;
+  try { dispatched = await dispatchWebhookWork({ taskId, title, message: entry.body, tokenHash, origin: entry.source }); }
+  finally { triggerDeciding.delete(id); }
+  if (!dispatched) {
     // The card is what the caller polls and what god works from. Leave the entry
     // pending so the operator can approve again once the hive is writable.
     return entry;
@@ -8525,7 +8721,7 @@ async function gcPreservedWorktrees(): Promise<void> {
       // (a) Worktree already gone (removed at clean teardown, or god removed it by
       //     hand per the preserve note) → just reclaim the scratch dir + drop tracking.
       if (!existsSync(e.wtPath)) {
-        removeWorkerScratch(e.workerId);
+        await removeWorkerScratch(e.workerId);
         preservedWorktrees.delete(key);
         console.log(`[worker gc] ${e.workerId}: worktree already gone — reclaimed scratch`);
         continue;
@@ -8537,7 +8733,7 @@ async function gcPreservedWorktrees(): Promise<void> {
       if (!safe.gc) continue; // keep — fail-safe
       const r = await removeWorktree(e.origCwd, e.wtPath);
       if (!r.ok) { noteWorktreeRemove(r, { agent: e.workerId, wtPath: e.wtPath, origCwd: e.origCwd, site: 'worker-gc' }); continue; }
-      removeWorkerScratch(e.workerId);
+      await removeWorkerScratch(e.workerId);
       preservedWorktrees.delete(key);
       console.log(`[worker gc] reclaimed ${e.workerId} (${safe.detail})`);
       informGod(
@@ -8808,6 +9004,7 @@ function bootstrapHiveServices(): void {
   boardLivenessUnsub?.();
   boardLivenessUnsub = agentLiveness.onLivenessChange(() => { try { boardMonitor.tick(); } catch (e) { console.error('[board-monitor]', e); } });
   try { floorDigest.start(); boardStatus.request(); } catch (e) { console.error('[hive] floorDigest.start:', e); }
+  startScratchReaper();
   startEphemeralWorkerWatcher(); // poll HIVE_ROOT/spawn-requests → ephemeral workers
   // Phase 2: the loopback secret broker. Bind it BEFORE workers spawn so each spawn can
   // be granted a capability token + the broker URL in its env. Loopback-only, idempotent.
@@ -8824,6 +9021,11 @@ function bootstrapHiveServices(): void {
   // reply still belongs in the history.
   if ((readConfig().webhookTriggers ?? []).length > 0) startWebhookDoneObserver();
   hookServer.start();
+  // HEAVY-JOB-CREATE-TIMEOUT-UNHELD-108: start the heavy-job helper now, so its cold start is not paid
+  // inside the first heavy call's hook. Not awaited, and after start-up's own work (setImmediate).
+  // Not warmed while the hive is off (a fresh install before onboarding): this function returns
+  // above. Its reruns (onboarding, a home change) find it warmed already.
+  setImmediate(() => heavyJobs.warm());
   // AGY 1.1.48 - prepare Antigravity statusline capture. This TAKES nothing: the lease
   // on the user's global statusline is taken on the first AGY spawn and released when
   // the last AGY agent leaves. Startup only gives back a lease a dead run left behind.
@@ -8844,6 +9046,9 @@ function bootstrapHiveServices(): void {
   const retiredKeys = pruneRetiredConfigKeys();
   if (retiredKeys.length) { try { hive.appendLog({ kind: 'config-retired-keys-removed', keys: retiredKeys }); } catch { /* best-effort */ } }
 
+  // LAG-NAMED-STALLS-RESIDUAL-108: what the stale-requests beat reads is read off the main thread
+  // first; the beat armed below waits for it. Packaged only, as the beat is.
+  if (app.isPackaged) void hive.readReleaseRunsAhead();
   armAlwaysOnBeats();
 }
 
@@ -8991,7 +9196,7 @@ function armAlwaysOnBeats(): void {
     (blobFacesTimer as { unref?: () => void }).unref?.();
   }
   if (breakerBeatTimer) clearInterval(breakerBeatTimer);
-  breakerBeatTimer = setInterval(() => { try { runBreakerBeat(300_000); } catch (e) { console.error('[breaker beat]', e); } }, 30_000);
+  breakerBeatTimer = setInterval(() => { void runBreakerBeat(300_000).catch((e) => { console.error('[breaker beat]', e); }); }, 30_000);
   // REQUESTS-TAB-STALE (1.1.83): close the requests whose work is provably finished. Data only.
   if (staleRequestsTimer) clearInterval(staleRequestsTimer);
   runStaleRequestsBeat();
@@ -9071,8 +9276,9 @@ function onSystemResume(reason: string): void {
   try {
     hive.stopRouter();
     hive.startRouter();
-    const drained = hive.routeOnce();
-    if (drained > 0) console.log(`[power] ${reason} — flushed ${drained} queued hive message(s)`);
+    void hive.routeOnce().then((drained) => {
+      if (drained > 0) console.log(`[power] ${reason} — flushed ${drained} queued hive message(s)`);
+    }).catch((e) => console.error('[power] router drain on resume', e));
   } catch (e) { console.error('[power] router re-arm on resume', e); }
   try { syncKeepAwake(); } catch (e) { console.error('[power] syncKeepAwake on resume', e); }
   const awayMs = lastSuspendAt != null ? Date.now() - lastSuspendAt : null;
@@ -9150,7 +9356,10 @@ app.whenReady().then(() => {
       console.error('[dev-isolation] ' + msg);
       if (!DEV_HIDDEN) { try { dialog.showErrorBox('Guppy DEV — isolation guard', msg); } catch { /* headless */ } }
       allowQuit = true;
-      app.exit(97);
+      // E45-EXIT-STARTUP-SHAPES-108: exit one loop turn later, never inside this whenReady
+      // callback. Electron 45 can crash tearing down from inside a startup callback while
+      // Chromium startup work is still on its thread pool; the code stays exactly 97.
+      setImmediate(() => app.exit(97));
       return;
     }
     console.warn(`[dev-isolation] live check OK — hive=${live.hiveRoot} palace=${live.palace} pipe=${live.pipeName}`);
@@ -9600,6 +9809,10 @@ app.on('will-quit', (e) => {
     ]),
     // NATIVE-MEMORY: drain in-flight memory requests, then stop the worker (bounded).
     nativeMemory.shutdown().catch(() => undefined),
+    // LAG-SYNC-WRITES-107: writes in flight land (bounded) and write-behind closes: a rename already under
+    // way is waited for, no other can start. finish then flushes the rest synchronously, with no older
+    // rename left to land over it after app.exit.
+    closeWrites(WRITE_BEHIND_SETTLE_MS).catch(() => undefined),
     // INT 1.1.99 fixup 4: an async capacity rename already in flight at saveNow lands first, then the
     // quit snapshot is written again (bounded), so an older snapshot never sits over the quit write.
     capacityStore.settleQuit(CAPACITY_QUIT_JOIN_MS).catch(() => undefined)

@@ -79,6 +79,63 @@ test('the parse is MEASURED on the installed xterm: the WriteBuffer slice method
   assert.ok(spent > 0, `parse time was measured (${spent.toFixed(1)} ms)`);
 });
 
+// MIRROR-PARSE-ZERO-108. On Windows process.threadCpuUsage is GetThreadTimes: a whole 15.6 ms step is
+// charged to whichever thread is running at the clock interrupt, and nothing in between. A parse slice
+// is a few ms, so it is charged 0 when no interrupt lands in it and a whole step (or several, if the
+// thread was preempted mid-slice) when one does: never its own work. The guard's sum is then luck, and
+// the test above can read 0 for one parse.
+// Judged slice by slice so the verdict does not depend on machine load. minW is the cheapest wall time
+// any slice took, so it is the work's cost as near as this run can know it (it only gets better as more
+// slices run, so sizing under a load spike corrects itself). Only slices with a wall time within
+// 1.5 x minW, and under 9.9 ms whatever the sizing came to, are judged. A true per-thread clock charges such a slice at least the work (>= minW, the
+// assert asks for half of it) and never more than its wall time (the assert allows 1.5x, for a clock
+// that converts cycles to ms). A step clock reads 0 for about two slices in three, and 0 always fails;
+// its other reading, one step of 15 ms or more, also fails because a judged slice is under 9.9 ms
+// (15 > 1.5 x 9.9). Slices preempted for longer are not judged.
+// For the fix: if the true clock comes from a native addon, a runtime that loads an older addon without
+// it (a packaged exe run as Node loads its own resources) is still on the step clock and stays red
+// here; that leg must say which addon it loaded, not pass or skip silently.
+test('MIRROR-PARSE-ZERO-108: the parse clock charges each short slice its own work', (t) => {
+  assert.equal(typeof M.threadCpuMs, 'function', 'this runtime has a thread clock');
+  // Which clock this leg is on, and which addon gave it (or why none did), in the run's own output.
+  t.diagnostic(`parse clock: ${M.threadCpuClock.kind} (${M.threadCpuClock.why})`);
+  let sink = 0; // keeps the loop from being optimised away
+  const work = (n) => { let x = 0; for (let i = 0; i < n; i++) x = (x + Math.imul(i, 2654435761)) | 0; sink ^= x; };
+  // The cheapest of several wall-timed runs is the closest to the work's CPU cost.
+  const wallOf = (n) => { let best = Infinity; for (let r = 0; r < 12; r++) { const t0 = performance.now(); work(n); best = Math.min(best, performance.now() - t0); } return best; };
+  work(5e6); // warm up, so the JIT is done before anything is sized
+  const n = Math.round(5 / (wallOf(2e6) / 2e6));
+  const sliceMs = wallOf(n);
+  assert.ok(sliceMs > 2, `the slice is long enough to be told from 0 (${sliceMs.toFixed(2)} ms)`);
+
+  // The product's wrapper on the product's default clock, around a slice method that does the work.
+  let charged = 0;
+  const wb = { _innerWrite() { work(n); } };
+  assert.equal(M.timeParse({ _core: { _writeBuffer: wb } }, (ms) => { charged += ms; }), true);
+  const WANT = 40;
+  const seen = []; // [wall ms, charged ms] of every slice run
+  let minW = sliceMs;
+  const MAX_WALL = 9.9; // 1.5x of it is under one 15 ms step, so a one-step charge is never in band
+  const judged = () => seen.filter(([wall]) => wall <= Math.min(1.5 * minW, MAX_WALL));
+  // Bounded in time as well as in tries: if nothing can be judged (the work running at half the speed
+  // it was sized at), this fails in seconds with the count, not after minutes of slices.
+  const stopAt = performance.now() + 20_000;
+  while (judged().length < WANT && seen.length < 2000 && performance.now() < stopAt) {
+    const before = charged;
+    const t0 = performance.now();
+    wb._innerWrite();
+    const wall = performance.now() - t0;
+    seen.push([wall, charged - before]);
+    minW = Math.min(minW, wall);
+  }
+  assert.ok(Number.isFinite(sink));
+  const fair = judged(); // against the final minW, so every slice is held to the same cost
+  assert.ok(fair.length >= WANT, `${WANT} slices ran without a long preemption (${fair.length} of ${seen.length} tried, cheapest ${minW.toFixed(2)} ms)`);
+  const wrong = fair.filter(([wall, got]) => !(got >= 0.5 * minW && got <= 1.5 * wall)).map(([wall, got]) => `${got.toFixed(1)} for ${wall.toFixed(1)}`);
+  assert.equal(wrong.length, 0,
+    `${wrong.length} of ${fair.length} slices of about ${minW.toFixed(1)} ms were charged something other than their work (ms charged for ms run): ${wrong.slice(0, 8).join(', ')}`);
+});
+
 test('CENSUS MUTANT: injected slice clock measures one parse, never capped-job descheduling; only the outermost slice is timed', () => {
   const calls = [];
   let now = 100;
@@ -103,26 +160,65 @@ test('CENSUS MUTANT: injected slice clock measures one parse, never capped-job d
 // to charge a non-CPU stall: wall time). The parse has no off-CPU path, so a stall inside a slice is the
 // thread waiting for a core, which is machine load, not mirror cost. Now the default clock is the
 // thread's own CPU: a waited slice costs (almost) nothing, a computing slice costs its CPU.
-test('MIRROR-GUARD-CPU-TIME: the default clock is the thread\'s CPU: a waited slice is not charged, a computing one is (wall-clock mutant)', () => {
-  assert.equal(typeof M.threadCpuMs, 'function', 'Node 24 / Electron 45 have process.threadCpuUsage');
+//
+// FLAKE-MIRROR-GUARD-CPU-TIME-COMPUTING-SLICE-108: the computing slice used to be sized on
+// process.threadCpuUsage, which on Windows is GetThreadTimes: a tick-sampled estimate (15.6 ms, charged
+// to whichever thread runs at the interrupt). Under load 151 "step ms" was between 127 and 188 ms of real
+// CPU (150 spins against 40 burners: min 127, p5 145, median 156, max 188), so the clock under test (the
+// cycle clock, which counts the cycles the thread really ran) read 115.4 against a 120 bar. The slice is
+// now sized on the clock under test, so it IS 121 ms of the CPU the assert judges (the product window
+// encloses the sizing window, so the reading cannot fall below it), and the step clock is kept only as an
+// independent cross-check that the clock under test is a CPU clock at the right scale: over the slice
+// the step reading must be within [0.6, 1.6] times the product reading. Measured step/true ratio
+// 156/188 = 0.83 to 156/127 = 1.23, widened by one 15.6 ms tick over 120 ms (0.13) is 0.70 to 1.36; the
+// band leaves room either side, and a clock at half scale reads a ratio of 2 and a double one 0.5.
+// The wall cap only bounds a clock that never moves (stuck at 0), which then fails the 120 assert
+// instead of hanging.
+function computingSliceRun(clock, capMs) {
   const calls = [];
   const word = new Int32Array(new SharedArrayBuffer(4));
   let mode = 'wait';
+  const step = () => { const u = process.threadCpuUsage(); return (u.user + u.system) / 1000; };
+  let stepMs = 0;
   const wb = { _innerWrite() {
     if (mode === 'wait') { Atomics.wait(word, 0, 0, 200); return; }
-    // A fixed amount of CPU, not of wall time, so a loaded machine cannot shorten it.
-    const cpu = () => { const u = process.threadCpuUsage(); return (u.user + u.system) / 1000; };
-    const end = cpu() + 120; while (cpu() < end) { /* compute */ }
+    const s0 = clock(); const st0 = step(); const w0 = performance.now();
+    while (clock() - s0 < 121 && performance.now() - w0 < capMs) { /* compute */ }
+    stepMs = step() - st0;
   } };
-  assert.equal(M.timeParse({ _core: { _writeBuffer: wb } }, (ms) => calls.push(ms)), true);
+  assert.equal(M.timeParse({ _core: { _writeBuffer: wb } }, (ms) => calls.push(ms), clock), true);
   wb._innerWrite();
   mode = 'spin';
   wb._innerWrite();
+  return { calls, stepMs };
+}
+function judgeComputingSlice({ calls, stepMs }) {
   assert.equal(calls.length, 2);
   // Windows' thread clock moves in 15.6 ms ticks: a 200 ms wait reads at most a tick or two, a wall
   // clock reads 200 or more. A slice that computes 120 ms of CPU reads at least that.
   assert.ok(calls[0] < 40, `A WAITED SLICE WAS CHARGED: ${calls[0]} ms of a 200 ms wait (wall clock?)`);
   assert.ok(calls[1] >= 120, `A COMPUTING SLICE WAS NOT CHARGED: ${calls[1]} ms of 120 ms CPU`);
+  const ratio = stepMs / calls[1];
+  assert.ok(ratio >= 0.6 && ratio <= 1.6, `THE CLOCK IS NOT AT CPU SCALE: the step clock read ${stepMs} ms against its ${calls[1]} ms (ratio ${ratio.toFixed(2)}, want 0.6 to 1.6)`);
+}
+test('MIRROR-GUARD-CPU-TIME: the default clock is the thread\'s CPU: a waited slice is not charged, a computing one is (wall-clock mutant)', () => {
+  assert.equal(typeof M.threadCpuMs, 'function', 'Node 24 / Electron 45 have process.threadCpuUsage');
+  judgeComputingSlice(computingSliceRun(M.threadCpuMs, 30000));
+});
+
+test('MIRROR-GUARD-CPU-TIME: the computing-slice judge goes red on a half-scale, a stuck and a wall clock', () => {
+  const real = M.threadCpuMs;
+  assert.equal(typeof real, 'function');
+  // FLAKE-MIRROR-GUARD-JUDGE-HALFSCALE-MISSED-108: when the judge does NOT go red, the failure names what it
+  // read (calls, stepMs, ratio), so a miss under load shows its step/true instead of a bare label.
+  const expectRed = (clock, capMs, re, label) => {
+    const run = computingSliceRun(clock, capMs);
+    const seen = `the judge did NOT go red: calls ${JSON.stringify(run.calls)}, stepMs ${run.stepMs}, ratio ${(run.stepMs / run.calls[1]).toFixed(2)}`;
+    assert.throws(() => judgeComputingSlice(run), re, `${label}: ${seen}`);
+  };
+  expectRed(() => real() * 0.5, 30000, /THE CLOCK IS NOT AT CPU SCALE/, 'a half-scale clock');
+  expectRed(() => 0, 300, /A COMPUTING SLICE WAS NOT CHARGED/, 'a clock stuck at 0 (and no hang)');
+  expectRed(() => performance.now(), 30000, /A WAITED SLICE WAS CHARGED/, 'a wall clock');
 });
 
 // Jim SHOULD (deb435f8): in Electron main, process.cpuUsage sums EVERY thread of the browser process
@@ -399,7 +495,7 @@ test('surfaces: a digest decision for god per off, the floor notice, and term re
   // The scheduler passes the host's status through (and a throwing host is no item).
   const root = fs.mkdtempSync(path.join(JAIL, 'digest-'));
   const host = { root: () => root, tasks: () => ({ tasks: [] }), taskMeta: () => ({}), flags: () => [], ledgerIssues: () => [], mirrorOff: () => off, send: () => {}, appendLog: () => {} };
-  new D.FloorDigest(host, undefined, () => now).run();
+  await new D.FloorDigest(host, undefined, () => now).run();
   assert.match(fs.readFileSync(path.join(root, D.FLOOR_DIGEST_FILE), 'utf8'), /mirror-off:/);
   const notice = COST.mirrorOffNotice(off, now);
   assert.equal(notice.error, 'mirror-auto-off');
@@ -425,7 +521,7 @@ test('WIRING: measured parse, ELU, spawn grace, re-arm, and the off surfaced to 
   assert.match(arm, /enabled: \(\) => readConfig\(\)\.terminalMirror !== false,/, 'the Human\'s config off is read at re-arm time');
   assert.doesNotMatch(arm, /clearInterval\(timer\)|eld\.disable\(\)/, 'an off never stops the sampler: it must be able to re-arm');
   assert.match(arm, /mirrorGuard = guard;/);
-  assert.match(idx, /function mirrorSurfaced\(\): void \{\n  try \{ floorDigest\.run\(\); \}/);
+  assert.match(idx, /function mirrorSurfaced\(\): void \{\n  void floorDigest\.run\(\)\.catch\(/);
   assert.ok(idx.indexOf('let mirrorGuard: MirrorCostGuard | null = null;') < idx.indexOf('const floorDigest = new FloorDigest({'), 'declared before the digest that reads it');
   assert.match(idx, /mirrorOff: \(\) => mirrorGuard\?\.status\(\) \?\? null,\n  send: \(msg, from\)/, 'the digest host');
   assert.match(idx, /ipcMain\.handle\('hive:integrity', async \(\) => \{\n  const off = mirrorGuard\?\.status\(\) \?\? null;\n  const issues = await hive\.integrityIssuesAsync\(\);\n  return off \? \[\.\.\.issues, mirrorOffNotice\(off, Date\.now\(\)\)\] : issues;/, 'the floor banner uses the off-main integrity scan');

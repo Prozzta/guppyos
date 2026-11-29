@@ -40,6 +40,9 @@ export const ALWAYS_WAKE_SENDERS: ReadonlySet<string> = new Set([
   // VOICE_ACTOR) and a worker's terminal failure to god with its Slack reply command (index
   // informGod). test/reads-quiet-181 keeps a census of every harness sender against this set.
   'michael-voice', 'ephemeral-worker',
+  // SCRATCH-DISK-REAP-108: a reap veto needs prompt owner attention; waiting up
+  // to the quiet-mail deadline can leave a large retained tree unexplained.
+  'scratch-reaper',
   // CLAIM-LEDGER W1: a claims-chain-broken or claims-key-missing alert to god (a ledger went read-only).
   'claims'
 ]);
@@ -99,8 +102,34 @@ export interface LedgerEntryLike {
   closedAt?: number | null;
 }
 
-/** The received mail of any agent, by id (main: hive.mail.ledger(id).entries; unknown = empty). */
-export interface WakeLedgers { entries(agentId: string): readonly LedgerEntryLike[] }
+/**
+ * The received mail of any agent, by id (main: hive.mail.ledger(id).entries; unknown = empty), and
+ * the ids of the cards an agent is WORKING (main: workingCards over tasks.json). A reader with no
+ * `working` knows of no board: rule (d) then never fires.
+ */
+export interface WakeLedgers {
+  entries(agentId: string): readonly LedgerEntryLike[];
+  working?(agentId: string): Iterable<string>;
+}
+
+/** A card as tasks.json holds it, as far as rule (d) reads it. */
+export interface WorkingCardLike { id: string; assignee?: string; status?: string }
+
+/** Card ids are matched without case: the board writes them in capitals, memory keys in lower case. */
+const cardKey = (id: string): string => id.trim().toLowerCase();
+
+/**
+ * FLOOR-INBOX-HOLD-DELAYS-BENCH-GO (1.1.108): the cards `agentId` is working, by the board: the
+ * assignee is this agent AND the status is doing. A card merely assigned (todo, blocked, done) is
+ * not being worked, and a doing card of another agent is that agent's.
+ */
+export function workingCards(tasks: readonly WorkingCardLike[] | undefined, agentId: string): string[] {
+  const out: string[] = [];
+  for (const c of tasks ?? []) {
+    if (c && c.assignee === agentId && c.status === 'doing' && typeof c.id === 'string') out.push(c.id);
+  }
+  return out;
+}
 
 /** The subject relays the Human ("spec correction from the Human"), or a broadcast's body does ("the
  *  Human's rule"); an addressed cc that merely quotes the Human in its body is not a relay. */
@@ -131,21 +160,94 @@ function stillOwed(x: LedgerEntryLike): boolean {
  *   (c)  the recipient has an open ask to the SENDER (in the sender's ledger) and this message does
  *        not name some other card: it is the result, however it was labelled (McCey's "RAYB-9 done"
  *        sent as inform to god). A message naming a card that matches none of them is about other
- *        work and stays quiet.
+ *        work and stays quiet;
+ *   (d)  it names a card the recipient is working by the BOARD (tasks.json: assignee = recipient,
+ *        status doing), whoever sent it and whatever it replies to: god's bench GO "in the slot
+ *        after Andy's suite", sent as agree in_reply_to JIM's static PASS on the card Creed was
+ *        doing, sat held for 30 min (2026-11-25, mail 5239f2). No ask is needed: a GO is no reply
+ *        to anything the recipient owes.
  * Only an unsolicited status FYI is left to the hold. The ledgers are read, never written; a reader
  * that throws is caught by mailWakeClass and fails open (it wakes).
  */
-export function solicitedQuietMail(e: MailWakeFacts, recipientId: string, ledgers: WakeLedgers): boolean {
+export function solicitedQuietMail(e: MailWakeFacts, recipientId: string, ledgers: WakeLedgers | WakeLedgerIndex): boolean {
+  const index = isWakeLedgerIndex(ledgers) ? ledgers : indexWakeLedgers(ledgers);
   if (e.inReplyTo) {
-    const orig = ledgers.entries(e.from).find((x) => x.id === e.inReplyTo || (!!x.senderId && x.senderId === e.inReplyTo));
+    const orig = index.of(e.from).byId.get(e.inReplyTo);
     if (orig && orig.from === recipientId) return true;
   }
   if (e.humanRelay === true) return true;
   if (e.broadcast === true && HOLD_NOTICE_RE.test(String(e.subject ?? ''))) return true;
-  const sameThread = (x: LedgerEntryLike) => (!!x.cardId && x.cardId === e.cardId) || (!!x.conversation && x.conversation === e.conversation);
-  const toSender = ledgers.entries(e.from).filter((x) => x.from === recipientId && stillOwed(x));
-  if (toSender.length && (!e.cardId || toSender.some(sameThread))) return true;
-  return ledgers.entries(recipientId).some((x) => stillOwed(x) && sameThread(x));
+  const sameThread = (x: OwedThreads | undefined) => !!x && ((!!e.cardId && x.cards.has(e.cardId)) || (!!e.conversation && x.conversations.has(e.conversation)));
+  const toSender = index.of(e.from).owedFrom.get(recipientId);
+  if (toSender && (!e.cardId || sameThread(toSender))) return true;
+  if (e.cardId && index.working(recipientId).has(cardKey(e.cardId))) return true;
+  return sameThread(index.of(recipientId).owed);
+}
+
+/** The cards and conversations of a set of asks still owed (a set is made only when it has an ask). */
+interface OwedThreads { cards: Set<string>; conversations: Set<string> }
+
+/** One holder's ledger, walked once: what the solicited rules ask of it, each answered by a lookup. */
+interface HolderIndex {
+  /** The first entry in ledger order with this id or this sender_id (rule a1's `find`). */
+  byId: Map<string, LedgerEntryLike>;
+  /** The asks the holder still owes, by who sent them (rule c). */
+  owedFrom: Map<string, OwedThreads>;
+  /** Every ask the holder still owes (rule a2). */
+  owed: OwedThreads;
+}
+
+/**
+ * LAG-QUIET-PENDING-108: the ledgers as solicitedQuietMail reads them, each holder's ledger read
+ * and walked at most ONCE for the life of the index. The hook makes one per pass, so a pass over
+ * N pending ids costs one walk per distinct holder (the recipient and each sender) instead of up to
+ * three walks per id. The answers are the ones the walks gave. A reader that throws is not kept:
+ * it is asked again for the next id, and throws again (mailWakeClass fails open, as before).
+ */
+export interface WakeLedgerIndex {
+  of(holder: string): HolderIndex;
+  /** The cards the agent is working (rule d), as card keys; the board is read once per agent. */
+  working(agentId: string): ReadonlySet<string>;
+}
+
+const WAKE_LEDGER_INDEX = Symbol('wakeLedgerIndex');
+function isWakeLedgerIndex(x: WakeLedgers | WakeLedgerIndex): x is WakeLedgerIndex {
+  return (x as { [WAKE_LEDGER_INDEX]?: true })[WAKE_LEDGER_INDEX] === true;
+}
+
+export function indexWakeLedgers(ledgers: WakeLedgers): WakeLedgerIndex {
+  const made = new Map<string, HolderIndex>();
+  const threads = (): OwedThreads => ({ cards: new Set(), conversations: new Set() });
+  const note = (t: OwedThreads, x: LedgerEntryLike) => {
+    if (x.cardId) t.cards.add(x.cardId);
+    if (x.conversation) t.conversations.add(x.conversation);
+  };
+  const of = (holder: string): HolderIndex => {
+    const have = made.get(holder);
+    if (have) return have;
+    const h: HolderIndex = { byId: new Map(), owedFrom: new Map(), owed: threads() };
+    for (const x of ledgers.entries(holder)) {
+      if (!h.byId.has(x.id)) h.byId.set(x.id, x);
+      if (x.senderId && !h.byId.has(x.senderId)) h.byId.set(x.senderId, x);
+      if (!stillOwed(x)) continue;
+      note(h.owed, x);
+      let t = h.owedFrom.get(x.from);
+      if (!t) h.owedFrom.set(x.from, t = threads());
+      note(t, x);
+    }
+    made.set(holder, h);
+    return h;
+  };
+  const boards = new Map<string, ReadonlySet<string>>();
+  const working = (agentId: string): ReadonlySet<string> => {
+    const known = boards.get(agentId);
+    if (known) return known;
+    const cards = new Set<string>();
+    for (const id of ledgers.working?.(agentId) ?? []) cards.add(cardKey(id));
+    boards.set(agentId, cards);
+    return cards;
+  };
+  return { of, working, [WAKE_LEDGER_INDEX]: true } as WakeLedgerIndex;
 }
 
 export type MailWakeClass = 'wake' | 'quiet';

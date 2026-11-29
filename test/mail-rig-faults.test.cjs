@@ -26,6 +26,31 @@ const acted = async (rig, agentId, id) => (await rig.entry(agentId, id))?.state 
 const actedRows = async (rig, id) => (await rig.rows('mail')).filter((r) => r.stage === 'acted' && (r.ids ?? []).includes(id));
 
 const beatUntil = (rig, fn, opts) => rig.beatUntil(fn, opts);
+// MAIL-RIG-F11-IDLE-TIMEOUT-108: an F11 test takes ONE post-grace beat, so main must already hold the
+// facts that beat reads. Wait for the host's own receipts (not the shim's one-way exits): the submit's
+// settle COMMITTED (a late one re-opens the epoch) and the PostInvocation after the last
+// PreInvocation (a late one keeps it invoking). Each wait fails by name if its receipt never comes.
+async function awaitHostReceipts(rig, id) {
+  await waitFor(async () => (await rig.call('diags')).some((d) => d.stage === 'settle' && d.agentId === id && d.outcome === 'COMMITTED'), { what: `host settle COMMITTED for ${id}` });
+  await waitFor(async () => {
+    const hooks = (await rig.call('diags')).filter((d) => d.stage === 'hook' && d.agentId === id);
+    const pre = hooks.map((d) => d.event).lastIndexOf('PreInvocation');
+    return pre >= 0 && hooks.slice(pre + 1).some((d) => d.event === 'PostInvocation');
+  }, { what: `host receipt of the PostInvocation for ${id}` });
+}
+
+// ——————————————————————————————————————————————————————————————————————————— preconditions
+
+// SETARCHIVED-SILENT-LOSS-F9B-108: without the fs-handle addon, renameWithRetry falls back to a plain
+// rename that refuses to replace a file its own process is reading. The rig's registry writes then fail
+// and F9b goes red for a reason that is not the code under test. The addon is gitignored and built by
+// postinstall, so a worktree with a junctioned node_modules lacks it. Fail first, by path.
+test('P0 the POSIX rename addon loads (win32)', async (t) => {
+  if (process.platform !== 'win32') return t.skip(`the POSIX rename addon is win32-only (platform ${process.platform})`);
+  const probed = path.join(__dirname, '..', 'resources', 'fs-handle', 'bin', 'guppy_fs_handle.node');
+  const cap = require('./load-ts.cjs')('src/main/atomicJson.ts').renameAddonCapability();
+  assert.equal(cap.available, true, `POSIX rename addon unavailable (${cap.reason}); expected ${probed}: build resources/fs-handle (npm install or tools/build-fs-handle.cjs)`);
+});
 
 // ——————————————————————————————————————————————————————————————————————————— the rig itself
 
@@ -276,9 +301,21 @@ test('F6 INTERFERED, then ALREADY_HANDLED / SEND_AGAIN: the ledger follows the t
 // over a staged wake holds it INTERFERED like a person's; god then reads, clears and sends through
 // `term` (origin GOD, no screen gate, no admission); the turn god started acts the mail; the held
 // look sees only god's keys since the hold, releases the claim, and nothing is typed twice.
-test('G1 god unsticks a held wake through term: INTERFERED by god, god clears and sends, the mail is acted once, the held look releases', T, async (t) => {
+// MAIL-RIG-G1-NO-ECHO-108: each held look is taken only once the rig screen COVERS god's keys
+// (Rig.screenCovers: the stub read them and the host received that echo). The interference verdict
+// is host counters alone, so before this the first look ran 1.7 s after god's key whether or not
+// the stub had echoed anything: under load it read the composer of before the keys (empty) and
+// RELEASED. The second cell holds the stub's stdin (scenario.echoHold) so that case is certain: its
+// control states that god's keys are not on the screen after the quiet time, then the hold ends.
+// G1b (HELD-WAKE-ECHO-LAG-RELEASE): the third cell takes a look BEFORE the echo, while the stub
+// still holds its stdin. The composer it reads is the clean one of before god's keys; on the base
+// that look RELEASED and the wake was staged again over god's draft. The owner now keeps the hold
+// while the PTY has printed nothing since the last typed input ('input-not-echoed').
+// The wait before the last look guards load only (no cell holds it).
+const ECHO_RELEASE_MS = 800;   // the hold ends this long after the cue: a look not waiting for the echo runs first
+const g1 = (scenario, { echoHeld = false, earlyLook = false } = {}) => async (t) => {
   const rig = await startRig(t);
-  await rig.setup([{ id: 'cl-a', flavour: 'claude', scenario: {} }]);
+  await rig.setup([{ id: 'cl-a', flavour: 'claude', scenario }]);
   await rig.call('armInterfere', { id: 'cl-a', by: 'GOD' });
   const m = await rig.call('send', { to: 'cl-a', subject: 'g1', body: 'stuck behind god' });
   await rig.beat();
@@ -288,8 +325,29 @@ test('G1 god unsticks a held wake through term: INTERFERED by god, god clears an
   assert.ok(await rig.call('inhibition', { id: 'cl-a' }), 'the PTY is held');
   assert.equal(rig.prompts('cl-a').length, 0, 'no Enter on god\'s text');
   await sleep(1_700);   // HUMAN_QUIET_MS after god's key
+  if (echoHeld) {
+    const pt = await rig.call('ptyTrace', { id: 'cl-a' });
+    const inputs = rig.transcript('cl-a').filter((r) => r.kind === 'pty-input');
+    assert.deepEqual([pt.echoSeen, inputs.length], [0, 0], "control: the hold kept god's keys off the screen past the quiet time (no echo at the host, no input read by the stub)");
+    if (earlyLook) {
+      const before = await rig.call('recheckHeld', { id: 'cl-a' });
+      const stamps = await rig.call('ptyTrace', { id: 'cl-a' });
+      assert.deepEqual([before.kind, before.why], ['HELD', 'input-not-echoed'], `G1b: a look before god's keys printed anything keeps the hold (got ${JSON.stringify(before)}; trace ${JSON.stringify(stamps)})`);
+      assert.ok(await rig.call('inhibition', { id: 'cl-a' }), 'G1b: the PTY is still held');
+    }
+    rig.cue('cl-a', { cue: 'echo-release', afterMs: ECHO_RELEASE_MS });
+  }
+  await rig.screenCovers('cl-a', (d) => d.includes(' and god'), "god's typed text");
   const look0 = await rig.call('recheckHeld', { id: 'cl-a' });
-  assert.deepEqual([look0.kind, look0.why], ['HELD', 'god-draft-on-prompt'], "god's draft on the prompt is never erased by the look");
+  // MAIL-RIG-G1-STALE-MIRROR-108 (b): the reading this look trusted. echoSeen is the newest echo the
+  // host received; the stub's composer-write-* rows show whether composer.json was behind it (a write
+  // refused or given up), the stale-mirror shape behind the RELEASED red.
+  const screenWhy = async () => {
+    const pt = await rig.call('ptyTrace', { id: 'cl-a' }).catch((e) => ({ error: String(e) }));
+    const writes = rig.transcript('cl-a').filter((r) => /^composer-write-/.test(String(r.kind)));
+    return `echoSeen=${pt.echoSeen ?? pt.error}; composer-write rows (${writes.length}): ${JSON.stringify(writes)}`;
+  };
+  assert.deepEqual([look0.kind, look0.why], ['HELD', 'god-draft-on-prompt'], `god's draft on the prompt is never erased by the look (got ${JSON.stringify(look0)}; ${await screenWhy()})`);
 
   const read = await rig.call('term', { body: { action: 'read', agent: 'cl-a' } });
   assert.equal(read.body.ok, true, read.body.line);
@@ -300,8 +358,9 @@ test('G1 god unsticks a held wake through term: INTERFERED by god, god clears an
   await waitFor(() => acted(rig, 'cl-a', m.id), { what: "god's turn acts the mail" });
 
   await sleep(1_700);   // HUMAN_QUIET_MS after god's last key
+  await rig.screenCovers('cl-a', (d) => d === '' && rig.prompts('cl-a').length === 1, "god's cleared and sent line");
   const look = await rig.call('recheckHeld', { id: 'cl-a' });
-  assert.ok(['RELEASED', 'SUBMITTED'].includes(look.kind), `only god's keys since the hold: the look releases it (got ${JSON.stringify(look)})`);
+  assert.ok(['RELEASED', 'SUBMITTED'].includes(look.kind), `only god's keys since the hold: the look releases it (got ${JSON.stringify(look)}; ${await screenWhy()})`);
   assert.equal(await rig.call('inhibition', { id: 'cl-a' }), null, 'the hold is gone');
   for (let i = 0; i < 3; i++) { await rig.call('advance', { ms: 70_000 }); await rig.beat(); await sleep(300); }
   assert.equal(rig.prompts('cl-a').length, 1, "exactly god's one turn: no second wake");
@@ -311,7 +370,10 @@ test('G1 god unsticks a held wake through term: INTERFERED by god, god clears an
   assert.equal(forged.status, 403, 'a non-god caller is refused');
   const rows = (await rig.rows('term')).filter((r) => r.by === 'god-rig');
   assert.deepEqual(rows.map((r) => r.action), ['type', 'read', 'keys', 'send'], 'every god action is logged');
-});
+};
+test('G1 god unsticks a held wake through term: INTERFERED by god, god clears and sends, the mail is acted once, the held look releases', T, g1({}));
+test("G1 echo held: the stub reads none of the keys until after the quiet time; the held look still waits for god's draft on the screen", T, g1({ echoHold: true }, { echoHeld: true }));
+test("G1b echo held, early look: a look taken before god's keys printed anything keeps the hold; after the echo god's draft is still never erased", T, g1({ echoHold: true }, { echoHeld: true, earlyLook: true }));
 
 // ——————————————————————————————————————————————————————————————————————————— F7
 
@@ -459,6 +521,7 @@ test('F11 Stop never arrives (AGY false-active): the 30-minute stale-epoch back-
   await rig.beat();
   await waitFor(() => rig.contexts('ag-1').some((c) => c.ids.includes(m.id)), { what: 'surfaced at PreInvocation' });
   await waitFor(async () => (await rig.entry('ag-1', m.id))?.state === 'surfaced', { what: 'confirmed by latency' });
+  await awaitHostReceipts(rig, 'ag-1');
   // No Stop. AGY's statusline goes idle (the native idle the coordinator believes after its grace).
   const idleStatuses = async () => (await rig.call('diags')).filter((d) => d.stage === 'provider-status' && d.agentId === 'ag-1' && d.status === 'idle').length;
   const idleBefore = await idleStatuses();
@@ -495,6 +558,7 @@ test('F11 pin: a held AGY idle tick leaves lifecycle active through the first be
   await rig.beat();
   await waitFor(() => rig.contexts('ag-1').some((c) => c.ids.includes(m.id)), { what: 'surfaced at PreInvocation' });
   await waitFor(async () => (await rig.entry('ag-1', m.id))?.state === 'surfaced', { what: 'confirmed by latency' });
+  await awaitHostReceipts(rig, 'ag-1');
   await rig.call('holdProviderStatus', { id: 'ag-1' });
   const idleStatuses = async () => (await rig.call('diags')).filter((d) => d.stage === 'provider-status' && d.agentId === 'ag-1' && d.status === 'idle').length;
   const idleBefore = await idleStatuses();
@@ -507,6 +571,51 @@ test('F11 pin: a held AGY idle tick leaves lifecycle active through the first be
   await waitFor(async () => (await idleStatuses()) > idleBefore, { what: 'host receipt after release' });
   await rig.beat();
   await waitFor(async () => (await rig.call('wakeState', { id: 'ag-1' })).lifecycle === 'idle', { what: 'deferred idle on the next beat' });
+});
+
+// MAIL-RIG-F11-IDLE-TIMEOUT-108, race A: AGY's PostInvocation is one-way, so the shim's exit is not
+// main's receipt. While main has not taken it the invocation is still open (invoking), and the ONE
+// post-grace beat the F11 test takes cannot apply the deferred idle; no later beat comes, so that
+// test's "lifecycle idle" wait times out. The hold makes the late receipt certain, with no timer.
+test('F11 race A: a PostInvocation main has not yet received keeps the epoch open through the one post-grace beat; once received, the next beat closes it', T, async (t) => {
+  const rig = await startRig(t);
+  await rig.setup([{ id: 'ag-1', flavour: 'agy', scenario: { manualTurns: true } }]);
+  await rig.call('holdHook', { id: 'ag-1', event: 'PostInvocation' });
+  const m = await rig.call('send', { to: 'ag-1', subject: 'f11-race-a', body: 'the PostInvocation is late' });
+  await rig.beat();
+  await waitFor(() => rig.contexts('ag-1').some((c) => c.ids.includes(m.id)), { what: 'surfaced at PreInvocation' });
+  await waitFor(async () => (await rig.entry('ag-1', m.id))?.state === 'surfaced', { what: 'confirmed by latency' });
+  // Race B is out of play here: the submit's settle is already in.
+  await waitFor(async () => (await rig.call('diags')).some((d) => d.stage === 'settle' && d.agentId === 'ag-1' && d.outcome === 'COMMITTED'), { what: 'host settle COMMITTED' });
+  await waitFor(async () => (await rig.call('heldHooks', { id: 'ag-1' })) >= 1, { what: 'the PostInvocation sent and held' });
+  const idleStatuses = async () => (await rig.call('diags')).filter((d) => d.stage === 'provider-status' && d.agentId === 'ag-1' && d.status === 'idle').length;
+  const idleBefore = await idleStatuses();
+  rig.cue('ag-1', { cue: 'statusline', state: 'idle' });
+  await waitFor(() => rig.transcript('ag-1').some((r) => r.kind === 'statusline' && r.installed), { what: 'statusline tick' });
+  await waitFor(async () => (await idleStatuses()) > idleBefore, { what: 'host receipt of this idle status tick' });
+  // Today's F11 sequence: advance past the grace, ONE beat.
+  await rig.call('advance', { ms: 10_000 });
+  await rig.beat();
+  assert.equal((await rig.call('wakeState', { id: 'ag-1' })).lifecycle, 'active', 'the one beat cannot close an epoch whose PostInvocation main has not received');
+  assert.equal((await rig.call('releaseHook', { id: 'ag-1' })).released, 1, 'the held PostInvocation is delivered once');
+  await waitFor(async () => (await rig.call('diags')).some((d) => d.stage === 'hook' && d.agentId === 'ag-1' && d.event === 'PostInvocation'), { what: 'host receipt of the PostInvocation' });
+  await rig.beat();
+  await waitFor(async () => (await rig.call('wakeState', { id: 'ag-1' })).lifecycle === 'idle', { what: 'deferred idle on the next beat' });
+});
+
+// The guard's teeth: while main has not received the PostInvocation, awaitHostReceipts fails by
+// name instead of letting an F11 test take its one beat early; once received, it resolves.
+test('F11 receipts guard: awaitHostReceipts fails by name while the PostInvocation is held, and resolves once main receives it', T, async (t) => {
+  const rig = await startRig(t);
+  await rig.setup([{ id: 'ag-1', flavour: 'agy', scenario: { manualTurns: true } }]);
+  await rig.call('holdHook', { id: 'ag-1', event: 'PostInvocation' });
+  const m = await rig.call('send', { to: 'ag-1', subject: 'f11-guard', body: 'the PostInvocation is held' });
+  await rig.beat();
+  await waitFor(() => rig.contexts('ag-1').some((c) => c.ids.includes(m.id)), { what: 'surfaced at PreInvocation' });
+  await waitFor(async () => (await rig.call('heldHooks', { id: 'ag-1' })) >= 1, { what: 'the PostInvocation sent and held' });
+  await assert.rejects(awaitHostReceipts(rig, 'ag-1'), /waiting for host receipt of the PostInvocation for ag-1/, 'the guard names the missing receipt');
+  assert.equal((await rig.call('releaseHook', { id: 'ag-1' })).released, 1, 'the held PostInvocation is delivered once');
+  await awaitHostReceipts(rig, 'ag-1');
 });
 
 // ——————————————————————————————————————————————————————————————————————————— Q38

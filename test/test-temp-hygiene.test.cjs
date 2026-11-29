@@ -25,9 +25,10 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const runner = require('./tools/run-tests.cjs');
+const { rmTree } = require('./tools/rm-tree.cjs');
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'temp-hygiene-'));
-test.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+test.after(() => rmTree(tmpRoot));
 let n = 0;
 const fresh = (name) => { const d = path.join(tmpRoot, `${name}-${++n}`); fs.mkdirSync(d, { recursive: true }); return d; };
 
@@ -160,12 +161,125 @@ test('REMOVEDIR: waits while something holds the folder, and gives up after its 
   assert.equal(calls, 5, 'TEMP REMOVE: at 0, 250, 500, 750 and 1000 ms, then no more');
 });
 
+// Electron 45's rmSync cannot remove a read-only file on Windows, whereas current Node can.
+// budgetMs 0 makes this one removal attempt only; it does not alter the production default budget.
+test('REMOVEDIR: a folder holding READ-ONLY files goes at the first try without following a junction', async (t) => {
+  const { removeDir } = require('./tools/test-temp.cjs');
+  const disk = process.versions.electron ? require('original-fs') : fs;
+  const dir = disk.mkdtempSync(path.join(os.tmpdir(), 'ro-'));
+  const outside = disk.mkdtempSync(path.join(os.tmpdir(), 'ro-out-'));
+  const kept = path.join(outside, 'kept.txt');
+  const keptWritable = path.join(outside, 'kept-rw.txt');
+  try {
+    disk.mkdirSync(path.join(dir, 'objects', '0b'), { recursive: true });
+    for (const file of [path.join(dir, 'top.txt'), path.join(dir, 'objects', '0b', 'deep')]) {
+      disk.writeFileSync(file, 'x'); disk.chmodSync(file, 0o444);
+    }
+    disk.writeFileSync(kept, 'x'); disk.chmodSync(kept, 0o444);
+    disk.writeFileSync(keptWritable, 'x');
+    try { disk.symlinkSync(outside, path.join(dir, 'outside'), 'junction'); } catch (error) { t.skip(`junction unavailable: ${error.message}`); return; }
+    assert.equal(await removeDir(dir, { budgetMs: 0 }), true, 'TEMP REMOVE: read-only files do not stop removal');
+    assert.equal(disk.existsSync(dir), false, 'TEMP REMOVE: the folder is gone');
+    assert.equal(disk.existsSync(kept), true, 'TEMP REMOVE: a file behind the junction stays');
+    assert.equal(disk.readFileSync(kept, 'utf8'), 'x', 'TEMP REMOVE: a file behind the junction stays');
+    assert.equal(disk.statSync(kept).mode & 0o200, 0, 'TEMP REMOVE: it stays read-only too');
+    assert.equal(disk.existsSync(keptWritable), true, 'TEMP REMOVE: a writable file behind the junction stays too');
+    assert.equal(disk.readFileSync(keptWritable, 'utf8'), 'x', 'TEMP REMOVE: a writable file behind the junction stays too');
+  } finally {
+    for (const d of [dir, outside]) {
+      if (!disk.existsSync(d)) continue;
+      await removeDir(d, { budgetMs: 0 });
+    }
+  }
+});
+
+test('REMOVEDIR: a child junction is unlinked before recursive removal reaches its writable target', async (t) => {
+  const { removeDir } = require('./tools/test-temp.cjs');
+  const disk = process.versions.electron ? require('original-fs') : fs;
+  const dir = disk.mkdtempSync(path.join(os.tmpdir(), 'ro-child-'));
+  const outside = disk.mkdtempSync(path.join(os.tmpdir(), 'ro-child-out-'));
+  const kept = path.join(outside, 'kept-rw.txt');
+  try {
+    disk.writeFileSync(kept, 'x');
+    try { disk.symlinkSync(outside, path.join(dir, 'a-outside'), 'junction'); } catch (error) { t.skip(`junction unavailable: ${error.message}`); return; }
+    const owned = path.join(dir, 'z-read-only.txt');
+    disk.writeFileSync(owned, 'x'); disk.chmodSync(owned, 0o444);
+    assert.equal(await removeDir(dir, { budgetMs: 0 }), true, 'TEMP REMOVE: the owned read-only file does not stop removal');
+    assert.equal(disk.existsSync(kept), true, 'TEMP REMOVE: a writable file behind the child junction stays');
+    assert.equal(disk.readFileSync(kept, 'utf8'), 'x', 'TEMP REMOVE: a writable file behind the child junction stays');
+  } finally {
+    for (const d of [dir, outside]) {
+      if (disk.existsSync(d)) await removeDir(d, { budgetMs: 0 });
+    }
+  }
+});
+
+test('REMOVEDIR: a root junction is unlinked without changing its read-only target', async (t) => {
+  const { removeDir } = require('./tools/test-temp.cjs');
+  const disk = process.versions.electron ? require('original-fs') : fs;
+  const outside = disk.mkdtempSync(path.join(os.tmpdir(), 'ro-root-out-'));
+  const link = path.join(os.tmpdir(), `ro-root-${process.pid}-${Date.now()}`);
+  const kept = path.join(outside, 'kept.txt');
+  try {
+    disk.writeFileSync(kept, 'x'); disk.chmodSync(kept, 0o444);
+    try { disk.symlinkSync(outside, link, 'junction'); } catch (error) { t.skip(`junction unavailable: ${error.message}`); return; }
+    assert.equal(await removeDir(link, { budgetMs: 0 }), true, 'TEMP REMOVE: a root junction is unlinked');
+    assert.equal(disk.existsSync(link), false, 'TEMP REMOVE: the root junction is gone');
+    assert.equal(disk.readFileSync(kept, 'utf8'), 'x', 'TEMP REMOVE: a root junction target stays');
+    assert.equal(disk.statSync(kept).mode & 0o200, 0, 'TEMP REMOVE: a root junction target stays read-only');
+  } finally {
+    for (const d of [link, outside]) {
+      if (disk.existsSync(d)) await removeDir(d, { budgetMs: 0 });
+    }
+  }
+});
+
+test('TEMPDIR: a tempDir folder holding a READ-ONLY file is gone when its process exits', () => {
+  const root = fresh('tempdir-ro');
+  const script = path.join(fresh('script-ro'), 'uses.test.cjs');
+  fs.writeFileSync(script, `const { tempDir } = require(${JSON.stringify(path.join(__dirname, 'tools', 'test-temp.cjs'))});const fs = require('fs');const p = require('path');`
+    + "const a = tempDir('ro-'); fs.writeFileSync(p.join(a, 'x'), '1'); fs.chmodSync(p.join(a, 'x'), 0o444); console.log(a);\n");
+  const env = { ...process.env, TEMP: root, TMP: root, TMPDIR: root };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, [script], { env, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.split(/\r?\n/).filter((line) => line.startsWith(root)).length, 1, `TEMP DIR: the folder was made in the temp folder\n${result.stdout}`);
+  assert.deepEqual(fs.readdirSync(root), [], 'TEMP DIR: it is removed when the process exits');
+});
+
 // INT102-TEST-FOLLOWUPS (Jim, INT-1.1.102 NIT 1): GUPPY_SHARED_LOCALAPPDATA, the REAL local app-data
 // folder, reaches every jailed child. It is read-only by convention; this pins the convention: one
 // setter (the preload), only the known readers, and those readers only list and test paths in it.
 const SHARED_LAD = 'GUPPY_SHARED_LOCALAPPDATA';
 const SHARED_LAD_SETTER = 'test/tools/temp-jail-preload.cjs';
-const SHARED_LAD_READERS = ['test/rebrand-a-182.test.cjs', 'test/rebrand-updater-base-183.test.cjs', 'test/scheme-drop-187.test.cjs'];
+// FS-REMOVE-READDIR-GAP-108: + installed-guppy.cjs, which finds the installed app for the Electron-as-Node tests.
+const SHARED_LAD_READERS = ['test/rebrand-a-182.test.cjs', 'test/rebrand-updater-base-183.test.cjs', 'test/scheme-drop-187.test.cjs', 'test/tools/installed-guppy.cjs'];
+// DRILL-TREE-SELF-BUILD-108: one OWNER beside the readers. The 1.1.83 drill tree is built once and kept
+// under <shared LOCALAPPDATA>/guppy-test-fixtures, outside the per-file jail, so its library has to
+// name the shared folder. It is the only file that may write below it, and it writes below
+// <shared>/guppy-test-fixtures (the tree, and its .building- and .tmp- folders beside the tree).
+// This rule pins who names the variable; it is NOT a write fence. The build's children get the real
+// LOCALAPPDATA through baseEnv on purpose, so they share the machine's npm, Electron and node-gyp
+// caches there (no download per jail), as a developer's own npm run does.
+// Its test file names the variable once, as a key handed to treeLocation.
+const SHARED_LAD_OWNER = 'test/tools/drill-tree-183.cjs';
+const SHARED_LAD_OWNER_TEST = 'test/drill-tree-183.test.cjs';
+const SHARED_LAD_OWNER_LINES = [
+  'const local = env.GUPPY_SHARED_LOCALAPPDATA || env.LOCALAPPDATA;',                            // treeLocation
+  'if (env.GUPPY_SHARED_LOCALAPPDATA) out.LOCALAPPDATA = env.GUPPY_SHARED_LOCALAPPDATA;',        // baseEnv: the old build's child
+  'const local = env.GUPPY_SHARED_LOCALAPPDATA || env.LOCALAPPDATA;',                            // localModel
+];
+const SHARED_LAD_OWNER_TEST_LINES = ["assert.equal(D.treeLocation({ ...all, GUPPY_SHARED_LOCALAPPDATA: path.join(jail, 'real') }).tree, path.join(jail, 'real', 'guppy-test-fixtures', 'guppy-v1.1.83'));"];
+/** The problems with the owner's text (or its test's): the variable set, read from process.env rather
+ *  than from the env object handed in, or named on a line that is not one of the known ones. */
+function sharedLadOwnerProblems(text, lines) {
+  const out = [];
+  if (new RegExp(`${SHARED_LAD}['"\\]]?\\s*=(?!=)`).test(text)) out.push('the variable is set');
+  if (text.includes(`process.env.${SHARED_LAD}`) || text.includes(`process.env['${SHARED_LAD}']`)) out.push('read from process.env, not from the env handed in');
+  const named = text.split(/\r?\n/).filter((l) => l.includes(SHARED_LAD)).map((l) => l.trim());
+  if (JSON.stringify(named) !== JSON.stringify(lines)) out.push(`named on other lines: ${JSON.stringify(named)}`);
+  return out;
+}
 const FS_WRITES = /\b(?:writeFile|appendFile|copyFile|cp|rm|rmdir|unlink|mkdir|mkdtemp|rename|symlink|link|truncate|chmod|utimes|open)(?:Sync)?\s*\(/;
 /** The problems with one reader's text: the shared folder used other than by listing, or a derived
  *  path (cache, makensis, plugins) handed to an fs write. */
@@ -194,7 +308,7 @@ test('SHARED LOCALAPPDATA: one setter, the known readers only, and they only rea
   for (const d of ['src', 'scripts', 'test', 'build']) if (fs.existsSync(path.join(root, d))) walk(path.join(root, d));
   const rel = (p) => path.relative(root, p).split(path.sep).join('/');
   const users = files.map(rel).filter((f) => f !== 'test/test-temp-hygiene.test.cjs' && fs.readFileSync(path.join(root, f), 'utf8').includes(SHARED_LAD)).sort();
-  assert.deepEqual(users, [...SHARED_LAD_READERS, SHARED_LAD_SETTER].sort(), 'ONLY THE PRELOAD AND THE KNOWN READERS NAME THE SHARED LOCALAPPDATA (src and scripts never do)');
+  assert.deepEqual(users, [...SHARED_LAD_READERS, SHARED_LAD_SETTER, SHARED_LAD_OWNER, SHARED_LAD_OWNER_TEST].sort(), 'ONLY THE PRELOAD, THE KNOWN READERS AND THE DRILL TREE (ITS ONE OWNER) NAME THE SHARED LOCALAPPDATA (src and scripts never do)');
   const setter = fs.readFileSync(path.join(root, SHARED_LAD_SETTER), 'utf8');
   assert.equal(setter.split(`process.env.${SHARED_LAD} =`).length - 1, 1, 'THE PRELOAD SETS IT ONCE');
   for (const f of SHARED_LAD_READERS) {
@@ -202,6 +316,20 @@ test('SHARED LOCALAPPDATA: one setter, the known readers only, and they only rea
     assert.ok(!text.includes(`process.env.${SHARED_LAD} =`), `${f}: A READER NEVER SETS IT`);
     assert.deepEqual(sharedLadProblems(text), [], `${f}: THE SHARED LOCALAPPDATA IS ONLY READ`);
   }
+  // The owner (DRILL-TREE-SELF-BUILD-108): the drill-tree library and its test name the variable only
+  // on the known lines, never set it, and take it from the env object handed in. The folder it
+  // builds in is below <shared>/guppy-test-fixtures (Jim NIT on 507fbee6: beside NAME too).
+  const owner = fs.readFileSync(path.join(root, SHARED_LAD_OWNER), 'utf8');
+  const ownerTest = fs.readFileSync(path.join(root, SHARED_LAD_OWNER_TEST), 'utf8');
+  assert.deepEqual(sharedLadOwnerProblems(owner, SHARED_LAD_OWNER_LINES), [], `${SHARED_LAD_OWNER}: THE OWNER NAMES THE SHARED LOCALAPPDATA ONLY ON ITS KNOWN LINES`);
+  assert.deepEqual(sharedLadOwnerProblems(ownerTest, SHARED_LAD_OWNER_TEST_LINES), [], `${SHARED_LAD_OWNER_TEST}: THE OWNER'S TEST ONLY HANDS THE NAME TO treeLocation`);
+  assert.ok(owner.includes("if (local) return managedAt(path.resolve(local, 'guppy-test-fixtures', NAME), 'LOCALAPPDATA');"), 'the owner builds only in its own folder under the shared one');
+  assert.ok(!SHARED_LAD_READERS.includes(SHARED_LAD_OWNER) && !SHARED_LAD_READERS.includes(SHARED_LAD_OWNER_TEST), 'the owner is not a reader: the readers keep the read-only rule');
+  // The owner scanner itself: a set, a process.env read and a new line are each caught.
+  assert.equal(sharedLadOwnerProblems(`${owner}\nprocess.env.${SHARED_LAD} = 'x';\n`, SHARED_LAD_OWNER_LINES).length, 3, 'a set through process.env is caught three ways');
+  assert.deepEqual(sharedLadOwnerProblems(`${owner}\nenv.${SHARED_LAD} = 'x';\n`, SHARED_LAD_OWNER_LINES).slice(0, 1), ['the variable is set'], 'a set on the env object is caught');
+  assert.equal(sharedLadOwnerProblems(`${owner}\nconst other = env.${SHARED_LAD};\n`, SHARED_LAD_OWNER_LINES).length, 1, 'a new line naming it is caught');
+  assert.equal(sharedLadOwnerProblems(owner.replace(`env.${SHARED_LAD} || env.LOCALAPPDATA`, `process.env.${SHARED_LAD} || env.LOCALAPPDATA`), SHARED_LAD_OWNER_LINES).length, 2, 'a read from process.env is caught');
   // The scanner itself: each way a reader could start writing is caught.
   const ok = fs.readFileSync(path.join(root, SHARED_LAD_READERS[0]), 'utf8');
   const rmIn = ok.replace('fs.readdirSync(cache).find((d) => /^nsis-\\d/', 'fs.rmSync(cache, { recursive: true }) || fs.readdirSync(cache).find((d) => /^nsis-\\d/');

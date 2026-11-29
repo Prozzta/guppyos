@@ -55,7 +55,9 @@ import {
 import { canonicalJson, keyIdOf, recordMac, sha256Hex } from './canonical';
 import { hiveIdOf, type HeadAnchorStore, type LedgerKeyRecord } from './keyProvider';
 import { provenStatKey, statKey } from '../statCacheKey';
+import { removePathLinkSafeSync } from '../linkSafeRemove';
 import { redactSecrets } from './redact';
+import { REKEY_COMMAND } from './rekeyCommand';
 import { normalizeTtl, parseStoredTtl, zonelessHint } from './ttl';
 import { DEFAULT_KEY_REGISTRY, KeyRegistryWriter, loadRegistryShared } from './registry';
 import { derive, keysTurnedSingle, singleKeyOf } from './derive';
@@ -109,6 +111,9 @@ export interface ClaimStoreDeps {
   monoNow?: () => number;
   /** The wall clock the roster's racy-stat rule compares with (statCacheKey.ts); tests drive it. */
   wallNow?: () => number;
+  /** LAG-CLAIMS-SEGMENTS-ASYNC-108: the repeating timer that keeps the roster fresh off-thread
+   *  (default: an unref'd setInterval); tests drive it. */
+  rosterInterval?: (fn: () => void, ms: number) => { clear(): void };
 }
 
 /** A10: the ids a supersede, retract or (non-sighting) event names: their statuses depend on more than their own key. */
@@ -126,6 +131,20 @@ function linkedInto(linked: Set<string>, records: readonly LedgerRec[], from: nu
 /** A19: records per turn when primeView builds a view's statuses from the worker's codes. */
 const PRIME_SLICE = 20000;
 
+/**
+ * Jim SHOULD 1 (CLAIMS-REKEY-SHARED-KEY): the exact way out when the shared key file exists but
+ * does not decrypt (create() and rekey both refuse it), and what the ledgers do afterwards.
+ */
+export function unreadableKeyRecovery(file: string): string {
+  return [
+    `The shared claim ledger key file does not decrypt: ${file}`,
+    'Nothing replaces it automatically: every floor that uses this Guppy user-data folder shares it.',
+    `Recovery (the Human): quit every Guppy instance, then move ${file} out of that folder. Keep the file: if it decrypts again later (for example under the Windows account that wrote it), putting it back makes the old ledgers verify again.`,
+    `After that, Guppy reports the key as missing. Each floor then needs a rekey, which only the Human can approve: that floor's god runs \`${REKEY_COMMAND}\` and the Human confirms it in that floor's Guppy window. Nothing runs it automatically.`,
+    'Until a floor is rekeyed, all of its claim ledgers stay read-only. The rekey makes a new key and writes one rekey line on each ledger under it. Records written before that line are accepted on their prev chain only: without the old key their MACs cannot be checked.',
+  ].join('\n');
+}
+
 const SEGMENT_RE = /^(\d{4})-(\d{2})\.jsonl$/;
 const AGENT_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
 const ID_RE = /^[ce]-[0-9a-f]{12,32}$/;
@@ -139,6 +158,12 @@ const ANCHOR_DELAY_MS = 1_000;
  *  claims folders, for a segment folder made by something other than this store (every change main
  *  makes drops it at once). The same bound config.json's cache uses (CONFIG_REVALIDATE_MS). */
 export const ROSTER_REVALIDATE_MS = 1_000;
+/** LAG-CLAIMS-SEGMENTS-ASYNC-108: a roster older than this is never answered: the census lists
+ *  synchronously and exactly instead (the hard bound on a stale answer, e.g. after a sleep). */
+export const ROSTER_MAX_AGE_MS = 30_000;
+/** How often the store itself starts the off-thread listing, census or no census, so that a
+ *  running app's roster stays well under ROSTER_MAX_AGE_MS. */
+export const ROSTER_KEEP_FRESH_MS = 10_000;
 const REF_VALUE_MAX = 500;
 
 const CLAIM_DRAFT_FIELDS = new Set(['t', 'kind', 'text', 'key', 'refs', 'ttl', 'pin', 'supersedes', 'supersedesReason', 'retracts', 'at', 'source', 'legacy', 'section', 'value', 'valueAgent']);
@@ -251,6 +276,9 @@ function isObj(v: unknown): v is Record<string, unknown> {
  *  has that size and tail (god + Jim, 2026-11-12); appended whole lines verify as before (extendRead). */
 type SegFp = { file: string; size: number; tail: Buffer };
 type VerifiedRead = { seen: SegFp[]; result: ReadResult; head: string; reached: Set<string> };
+/** LAG-CLAIMS-READ-108: a full read's BROKEN verdict with everything it was decided from: the segments as read, the
+ *  anchor main held (stored and unflushed) and the key (null: key-missing). */
+type BrokenRead = { seen: SegFp[]; result: ReadResult; anchor: string; key: Uint8Array | null };
 const TAIL_FP = 4096;
 function segFp(file: string, buf: Buffer, size = buf.length): SegFp {
   return { file, size, tail: Buffer.from(buf.subarray(Math.max(0, buf.length - TAIL_FP))) };
@@ -389,6 +417,9 @@ export class ClaimStore {
   /** readLedgerCached: the last chain-'ok' read per agent, the segment bytes it parsed and verified, the sha256 of
    *  its last line, and the head anchors it showed the ledger reaches. */
   private readonly verifiedReads = new Map<string, VerifiedRead>();
+  /** LAG-CLAIMS-READ-108: the last full read's broken verdict per agent (never in verifiedReads, which holds ok reads
+   *  only). See keepRead and brokenStill. */
+  private readonly brokenReads = new Map<string, BrokenRead>();
   /** A10: per agent, the ledger's records and derive's statuses, kept current across our own appends (see ledgerView). */
   private readonly views = new Map<string, LedgerView>();
   /** A17: why an agent's view was deleted (an append not on its head), for the next view's `dropped`. */
@@ -402,6 +433,8 @@ export class ClaimStore {
   private keyReg: { root: string; writer: KeyRegistryWriter } | null = null;
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly alerted = new Set<string>();
+  /** Paths whose failure was already logged this session (logOnce). */
+  private readonly loggedOnce = new Set<string>();
   private keyMissing = false;
   /** One open append handle per agent, on its newest segment: a close per append costs ~7 ms on
    *  Windows (an antivirus scan). Closed on a failure, a new month, a restore, close(), and after
@@ -431,6 +464,15 @@ export class ClaimStore {
     return names.map((n) => join(dir, n));
   }
 
+  /** segments(), listed off the caller's thread: the same names in the same order. Only the timed
+   *  census relist uses it; every verifying read keeps the sync listing. */
+  async segmentsAsync(agentId: string): Promise<string[]> {
+    const dir = this.claimsDir(agentId);
+    let names: string[] = [];
+    try { names = (await fsp.readdir(dir)).filter((n) => SEGMENT_RE.test(n)).sort(); } catch { names = []; }
+    return names.map((n) => join(dir, n));
+  }
+
   /**
    * LAG-MAIN-SYNC-FIXES item 3: every agent with a ledger (a segment, or an anchor: Jim A-2), as
    * main's claimLedgerAgents served it to each consumer (reader watchers, export, reconcile, the
@@ -439,7 +481,13 @@ export class ClaimStore {
    *   - the anchored half is read fresh every call (one revalidated anchor snapshot, keyProvider);
    *   - the segment half is cached and listed again when: this store created, swapped or restored a
    *     claims folder or a segment (rosterDirty), the agents/ folder's stat key moved (an agent
-   *     added or archived), or ROSTER_REVALIDATE_MS passed (a folder another process made).
+   *     added or archived). Those three list synchronously: the answer is exact on that call.
+   *   - once ROSTER_REVALIDATE_MS passed (a folder another process made under an existing agent)
+   *     the census answers the roster it has and lists again off the caller's thread
+   *     (relistRoster): that folder is in the roster one off-thread listing later.
+   *   - a roster older than ROSTER_MAX_AGE_MS is not answered: that census lists synchronously
+   *     and exactly. A timer (ROSTER_KEEP_FRESH_MS) starts the off-thread listing with no census
+   *     asking, so a running app does not reach that age; a sleep or a starved loop can.
    * Verification never reads this: readLedger lists the agent's own segments every time.
    */
   ledgerAgents(): string[] {
@@ -459,17 +507,77 @@ export class ClaimStore {
     const agentsDir = join(this.d.hiveRoot, 'agents');
     let key: string | null = null;
     let st: nodeFs.Stats | null = null;
+    // Stat before the listing: an agent added in between leaves a key older than the listing, so the next census lists again.
     try { st = nodeFs.statSync(agentsDir); key = statKey(st); } catch { /* no agents folder: no ledgers */ }
     const r = this.roster;
-    if (r && r.gen === this.rosterGen && r.key !== null && r.key === key && mono() - r.at < ROSTER_REVALIDATE_MS) return [...r.agents];
+    if (r && r.gen === this.rosterGen && r.key !== null && r.key === key) {
+      const age = mono() - r.at;
+      if (age < ROSTER_MAX_AGE_MS) {
+        if (age >= ROSTER_REVALIDATE_MS) this.relistRoster(r);
+        return [...r.agents];
+      }
+    }
     const gen = this.rosterGen;
     const at = mono();
     let names: string[] = [];
     try { names = nodeFs.readdirSync(agentsDir); } catch { names = []; }
     const agents = names.filter((a) => this.segments(a).length > 0);
     this.roster = { gen, at, key: st ? provenStatKey(st, (this.d.wallNow ?? Date.now)()) : null, agents };
+    this.keepRosterFresh();
     return [...agents];
   }
+
+  private rosterTimer: { clear(): void } | null = null;
+
+  /** Start the keep-fresh timer once there is a roster to keep (close() clears it; the next
+   *  census starts it again). A tick lists off-thread only a roster that still stands and whose
+   *  window has passed; a dirty one is left to the next census, which lists it exactly. */
+  private keepRosterFresh(): void {
+    if (this.rosterTimer) return;
+    const tick = (): void => {
+      const r = this.roster;
+      if (!r || r.gen !== this.rosterGen) return;
+      const mono = this.d.monoNow ?? (() => performance.now());
+      if (mono() - r.at >= ROSTER_REVALIDATE_MS) this.relistRoster(r);
+    };
+    const every = this.d.rosterInterval ?? ((fn: () => void, ms: number) => {
+      const t = setInterval(fn, ms);
+      t.unref();
+      return { clear: () => clearInterval(t) };
+    });
+    this.rosterTimer = every(tick, ROSTER_KEEP_FRESH_MS);
+  }
+
+  private rosterRelist: Promise<void> | null = null;
+
+  /**
+   * LAG-CLAIMS-SEGMENTS-ASYNC-108: the timed relist, off the caller's thread. The census answers
+   * from `from` meanwhile. One relist runs at a time. Its result replaces the roster only when
+   * the roster is still `from`: a late listing never overwrites a newer one. It carries `from`'s
+   * gen, so after an own write or close() (rosterDirty) the next census lists afresh. Never throws.
+   */
+  private relistRoster(from: { gen: number }): void {
+    if (this.rosterRelist) return;
+    const mono = this.d.monoNow ?? (() => performance.now());
+    const agentsDir = join(this.d.hiveRoot, 'agents');
+    const at = mono();
+    const run = async (): Promise<void> => {
+      let st: nodeFs.Stats | null = null;
+      // Stat before the listing, as in segmentAgents: a key taken after it would match a roster that lacks a folder added in between.
+      try { st = await fsp.stat(agentsDir); } catch { /* no agents folder: no ledgers */ }
+      let names: string[];
+      try { names = await fsp.readdir(agentsDir); } catch { return; } // not listed: the roster stands, the next census asks again
+      const agents: string[] = [];
+      for (const a of names) { if ((await this.segmentsAsync(a)).length > 0) agents.push(a); }
+      if (this.roster !== from) return; // a newer roster stands
+      this.roster = { gen: from.gen, at, key: st ? provenStatKey(st, (this.d.wallNow ?? Date.now)()) : null, agents };
+    };
+    const p = run().catch(() => undefined).finally(() => { if (this.rosterRelist === p) this.rosterRelist = null; });
+    this.rosterRelist = p;
+  }
+
+  /** Resolves when no timed relist is in flight (tests, and a caller that wants the fresh roster). */
+  rosterSettled(): Promise<void> { return this.rosterRelist ?? Promise.resolve(); }
 
   /** Does any agent have a claims segment? (C2: "first use" means none anywhere.) */
   anySegmentAnywhere(): boolean {
@@ -480,6 +588,32 @@ export class ClaimStore {
 
   private log(row: Record<string, unknown>): void {
     try { this.d.log?.(row); } catch { /* best effort */ }
+  }
+
+  /**
+   * Log a failure once per path per session. For the clean-ups that run on every ledger read or
+   * append and fail closed when an agent keeps a link in the way (finishPurgeSwap, backupIfDue):
+   * refusing is right, a log row on every pass is not. The row says `once: true`, so a reader
+   * knows later failures on that path were not logged.
+   */
+  private logOnce(path: string, row: Record<string, unknown>): void {
+    const key = `${String(row.kind)}:${path}`;
+    if (this.loggedOnce.has(key)) return;
+    this.loggedOnce.add(key);
+    this.log({ ...row, once: true });
+  }
+
+  /** CLAIMS-REKEY-SHARED-KEY: the shared key file exists but does not decrypt; it is left as is. */
+  private alertUnreadableKey(reason: string): void {
+    if (reason !== 'decrypt-failed') return;
+    const file = this.d.keys.file ?? 'claims-mac.key in the Guppy user-data folder';
+    // Jim SHOULD 1: name the file and the one way out. Nothing replaces the key automatically: it is
+    // shared by every floor of this user-data folder, and replacing it orphans their ledgers.
+    this.alertOnce('key-unreadable', {
+      kind: CLAIMS_ALERT_KEY_MISSING, file, to: ['god', 'human'],
+      reason: `the shared ledger key file exists but does not decrypt; it was not replaced: ${file}`,
+      recovery: unreadableKeyRecovery(file),
+    });
   }
 
   private alertOnce(dedup: string, row: Record<string, unknown>): void {
@@ -501,11 +635,13 @@ export class ClaimStore {
       // The bytes kept are the very buffers this read parsed and verified (not a second read that could race an append).
       const seen: SegFp[] = [];
       const before = this.anchorWant(agentId);
+      const held = this.anchorHeld(agentId);
       const r = this.readInner(agentId, seen);
-      this.keepRead(agentId, r, seen, before);
+      this.keepRead(agentId, r, seen, before, held);
       return r;
     } catch (e) {
       this.verifiedReads.delete(agentId);
+      this.brokenReads.delete(agentId);
       const chain: ChainBreak = { brokenAt: 'read', reason: 'parse' };
       this.log({ kind: 'claims-read-failed', agentId, error: String(e).slice(0, 200) });
       return { records: [], torn: null, chain };
@@ -525,6 +661,11 @@ export class ClaimStore {
    * was shown to reach. Anything else (a rekey line, a pending purge, a torn tail, no key, any changed earlier byte)
    * is a full readLedger, which reports and alerts as before. Re-verifying the 11.6k-line derived ledger on every
    * claims-sync append cost ~365 ms of the next brief.
+   * LAG-CLAIMS-READ-108 (god 88a9b0): a BROKEN ledger was re-read and re-verified in full by every ask (the periodic
+   * anchor check, each claims sync: 1578 ms on main for an 8.5 MB ledger cut at its head anchor), because only an ok
+   * read was kept. A full read's broken verdict is now kept beside it and answers while nothing that verdict was
+   * decided from has changed (brokenStill); the answer is the same break, so the ledger stays read-only. Any
+   * difference is a full readLedger, which reports and alerts as before.
    */
   readLedgerCached(agentId: string): ReadResult {
     const hit = this.verifiedReads.get(agentId);
@@ -535,16 +676,44 @@ export class ClaimStore {
       if (!want || hit.reached.has(want)) return hit.result;
     }
     if (hit && grown) { const r = this.extendRead(agentId, hit, grown); if (r) return r; }
+    const bad = hit ? undefined : this.brokenReads.get(agentId);
+    if (bad && this.brokenStill(agentId, bad)) return bad.result;
     return this.readLedger(agentId);
+  }
+
+  /** The anchor main holds for this agent, stored and unflushed, as one string; null while a purge's re-anchor is
+   *  pending or with no anchor store (a broken verdict is then neither kept nor served). */
+  private anchorHeld(agentId: string): string | null {
+    if (!this.d.headAnchor) return null;
+    const stored = this.d.headAnchor.get(this.d.hiveRoot, agentId);
+    if (stored?.pending) return null;
+    const soon = this.anchorTimers.get(agentId);
+    return JSON.stringify([stored?.head ?? null, stored?.lastId ?? null, soon?.head ?? null, soon?.lastId ?? null]);
+  }
+
+  /** A kept broken verdict still stands: the same segment files with the same sizes and tails and nothing after them,
+   *  the same anchor held, the same key (or still none). Every check a full read makes was made on exactly these. */
+  private brokenStill(agentId: string, bad: BrokenRead): boolean {
+    const grown = this.grownBytes(agentId, bad.seen);
+    if (!grown || grown.added.length !== 0 || grown.seen.length !== bad.seen.length) return false;
+    if (this.anchorHeld(agentId) !== bad.anchor) return false;
+    return this.keys() === bad.key;
   }
 
   /** Keep a chain-'ok', untorn read as this agent's verified read (an ok read reached the anchor it was checked
    *  against and adopted its head, so the anchor moves there); drop the kept one otherwise. */
-  private keepRead(agentId: string, r: ReadResult, seen: SegFp[], before: string | null): void {
+  private keepRead(agentId: string, r: ReadResult, seen: SegFp[], before: string | null, held: string | null): void {
+    this.brokenReads.delete(agentId);
     if (r.chain === 'ok' && !r.torn) {
       const head = this.state.get(agentId)?.head ?? '';
       this.verifiedReads.set(agentId, { seen, result: r, head, reached: new Set([before, head, this.anchorWant(agentId)].filter((h): h is string => !!h)) });
-    } else this.verifiedReads.delete(agentId);
+      return;
+    }
+    this.verifiedReads.delete(agentId);
+    // LAG-CLAIMS-READ-108: a broken verdict is kept only from a read of whole lines in existing segments (a torn
+    // tail was quarantined, a missing ledger is cheap to read), under the anchor held BEFORE the read: one that moved since is another anchor to brokenStill.
+    if (r.chain === 'ok' || r.torn || held === null || !seen.some((f) => f.size > 0)) return;
+    this.brokenReads.set(agentId, { seen, result: r, anchor: held, key: this.keys() });
   }
 
   /** The agent's segments as these files with this size and tail plus whole lines after them (`added`: the new
@@ -741,7 +910,7 @@ export class ClaimStore {
     pauses++;
     slice = clock();
     for (const agentId of agents) {
-      if (!AGENT_RE.test(agentId) || this.verifiedReads.has(agentId)) { skipped.push(agentId); continue; }
+      if (!AGENT_RE.test(agentId) || this.verifiedReads.has(agentId) || this.brokenReads.has(agentId)) { skipped.push(agentId); continue; }
       try {
         const gen = this.writeGen.get(agentId) ?? 0;
         const moved = (): boolean => (this.writeGen.get(agentId) ?? 0) !== gen || gen % 2 === 1; // odd: a write is in flight
@@ -753,6 +922,7 @@ export class ClaimStore {
           if (moved()) { skipped.push(agentId); return; }
           if (bufs.some((b) => b.length > 0 && b[b.length - 1] !== 0x0a)) { skipped.push(agentId); return; }
           const before = this.anchorWant(agentId);
+          const held = this.anchorHeld(agentId);
           const g = this.readCore(agentId, { files, bufs, torn: null, structural: null });
           let r: ReadResult;
           for (;;) {
@@ -760,7 +930,7 @@ export class ClaimStore {
             if (moved()) { g.return(undefined as never); skipped.push(agentId); return; }
             const s = g.next(); if (s.done) { r = s.value; break; } await tick();
           }
-          this.keepRead(agentId, r, files.map((f, i) => segFp(f, bufs[i])), before);
+          this.keepRead(agentId, r, files.map((f, i) => segFp(f, bufs[i])), before, held);
           warmed.push(agentId);
         })();
       } catch (e) {
@@ -852,12 +1022,13 @@ export class ClaimStore {
     if (stored?.pending && !this.anchorTimers.has(agentId)) {
       const to = stored.pending;
       if (reaches(to.head)) {
-        if (advance) anchors.set(this.d.hiveRoot, agentId, { head: to.head, lastId: to.lastId });
+        // Jim SHOULD 2: a failed anchor write is logged; the pending purge stays and the next check commits it.
+        if (advance) this.setAnchor(agentId, { head: to.head, lastId: to.lastId }, 'purge-commit');
         if (advance && head !== to.head) this.anchorSoon(agentId, head, lines[lines.length - 1].rec?.id ?? '');
         return 'ok';
       }
       if (stored.head && !reaches(stored.head)) return { brokenAt: 'head-anchor', reason: 'prev' };
-      if (advance) anchors.set(this.d.hiveRoot, agentId, { head: stored.head, lastId: stored.lastId });
+      if (advance) this.setAnchor(agentId, { head: stored.head, lastId: stored.lastId }, 'purge-drop');
     }
     // A head written by this process but not yet flushed is the newer anchor (Jim's note: a cut
     // inside the debounce window is caught in-process too).
@@ -910,8 +1081,26 @@ export class ClaimStore {
     if (!p) return;
     clearTimeout(p.t);
     this.anchorTimers.delete(agentId);
-    try { this.d.headAnchor?.set(this.d.hiveRoot, agentId, { head: p.head, lastId: p.lastId }); }
-    catch (e) { this.log({ kind: 'claims-anchor-failed', agentId, error: String(e).slice(0, 160) }); }
+    this.setAnchor(agentId, { head: p.head, lastId: p.lastId }, 'flush');
+  }
+
+  /**
+   * Jim SHOULD 2: every head-anchor write. The store behind it renames under a lock that can stay
+   * busy (5 s) or fail with EPERM after its retries; that is logged and reported, never thrown.
+   */
+  private setAnchor(agentId: string, a: { head: string; lastId: string }, at: string): boolean {
+    try { this.d.headAnchor?.set(this.d.hiveRoot, agentId, a); return true; }
+    catch (e) { this.log({ kind: 'claims-anchor-failed', agentId, at, error: String(e).slice(0, 160) }); return false; }
+  }
+
+  /** Jim SHOULD 2: the key-id record write; null when written, else the error (logged, never thrown). */
+  private recordKeyId(keyId: string, at: string): string | null {
+    try { this.d.keyRecord.set(this.d.hiveRoot, keyId); return null; }
+    catch (e) {
+      const error = String(e).slice(0, 160);
+      this.log({ kind: 'claims-key-record-failed', keyId, at, error });
+      return error;
+    }
   }
 
   /**
@@ -933,7 +1122,7 @@ export class ClaimStore {
       head = sha256Hex(line);
       try { lastId = (JSON.parse(line) as LedgerRec).id; } catch { /* the chain check reports it */ }
     }
-    this.d.headAnchor.set(this.d.hiveRoot, agentId, { head, lastId });
+    if (!this.setAnchor(agentId, { head, lastId }, 'reset')) return false;
     this.anchorTimers.delete(agentId);
     this.state.delete(agentId);
     this.alerted.forEach((k) => { if (k.startsWith(`chain:${agentId}:head-anchor`)) this.alerted.delete(k); });
@@ -1012,7 +1201,8 @@ export class ClaimStore {
       const expected = this.d.keyRecord.get(this.d.hiveRoot);
       if (expected === k.keyId) { this.keyMissing = false; this.key = k.key; return k.key; }
       if (!this.anySegmentAnywhere()) {
-        this.d.keyRecord.set(this.d.hiveRoot, k.keyId);
+        // No ledger exists yet, so nothing is unverifiable: a failed record is retried on the next use.
+        if (this.recordKeyId(k.keyId, 'first-use') !== null) return null;
         this.keyMissing = false; this.key = k.key; return k.key;
       }
       reason = expected ? 'the loaded key is not this ledger key' : 'no record of this ledger key';
@@ -1105,7 +1295,8 @@ export class ClaimStore {
 
   private serial<T>(agentId: string, fn: () => T | Promise<T>): Promise<T> {
     const prior = this.queues.get(agentId) ?? Promise.resolve();
-    const bump = (): void => { this.writeGen.set(agentId, (this.writeGen.get(agentId) ?? 0) + 1); };
+    // LAG-CLAIMS-READ-108: a queued write (append, purge, restore, reset) drops the kept broken verdict.
+    const bump = (): void => { this.writeGen.set(agentId, (this.writeGen.get(agentId) ?? 0) + 1); this.brokenReads.delete(agentId); };
     const run = async (): Promise<T> => { bump(); try { return await fn(); } finally { bump(); } };
     const next = prior.then(run, run);
     this.queues.set(agentId, next.catch(() => undefined));
@@ -1151,9 +1342,13 @@ export class ClaimStore {
     if (!key) {
       if (this.anySegmentAnywhere()) return { ok: false, error: 'the ledger is read-only: its key is missing; the Human has been alerted' };
       const made = this.d.keys.create();
-      if (!made.ok) return { ok: false, error: `no ledger key could be created (${made.reason})` };
+      if (!made.ok) {
+        this.alertUnreadableKey(made.reason);
+        return { ok: false, error: `no ledger key could be created (${made.reason})` };
+      }
+      const recErr = this.recordKeyId(made.keyId, 'first-use');
+      if (recErr !== null) return { ok: false, error: `the ledger key id could not be recorded (${recErr}); nothing was written` };
       key = made.key;
-      this.d.keyRecord.set(this.d.hiveRoot, made.keyId);
       this.key = made.key;
       this.keyMissing = false;
       this.log({ kind: 'claims-key-created', keyId: made.keyId });
@@ -1475,6 +1670,8 @@ export class ClaimStore {
 
   /** Close every append handle (quit, hive change). Appends after it reopen. */
   close(): void {
+    this.rosterDirty(); // the next census lists afresh, whatever a relist still in flight brings
+    if (this.rosterTimer) { this.rosterTimer.clear(); this.rosterTimer = null; }
     this.flushKeyRegistry();
     for (const a of [...this.fds.keys()]) this.closeFd(a);
     for (const a of [...this.anchorTimers.keys()]) this.flushAnchor(a);
@@ -1680,11 +1877,15 @@ export class ClaimStore {
   // ---------------------------------------------------------------- rekey (C2, Human only)
 
   /**
-   * The Human's Settings action after a lost key. Creates a new key, then appends to every agent's
-   * ledger a `rekey` event chained over its last record. Refused for an agent whose prev chain is
-   * broken or that has a MAC failure under a key that still loads (a forgery: G1.8). Never automatic.
+   * The Human's Settings action after a lost key. Uses the user-data folder's CURRENT key when it
+   * loads, and creates one only when no key file exists (CLAIMS-REKEY-SHARED-KEY: the key file is
+   * shared by every floor of the folder, so minting a new one would orphan the others; an existing
+   * key that does not decrypt is refused and alerted, never replaced). Then appends to every
+   * agent's ledger a `rekey` event chained over its last record, and records this floor's id under
+   * that key id. Refused for an agent whose prev chain is broken or that has a MAC failure under a
+   * key that still loads (a forgery: G1.8). Never automatic.
    */
-  async rekey(confirmedByHuman: true): Promise<{ ok: boolean; keyId?: string; rekeyed: string[]; refused: Array<{ agentId: string; why: string }> }> {
+  async rekey(confirmedByHuman: true): Promise<{ ok: boolean; keyId?: string; recorded?: boolean; rekeyed: string[]; refused: Array<{ agentId: string; why: string }> }> {
     if (confirmedByHuman !== true) return { ok: false, rekeyed: [], refused: [] };
     let agents: string[] = [];
     try { agents = nodeFs.readdirSync(join(this.d.hiveRoot, 'agents')).filter((a) => AGENT_RE.test(a) && this.segments(a).length > 0); } catch { agents = []; }
@@ -1701,8 +1902,12 @@ export class ClaimStore {
       this.log({ kind: 'claims-rekey', keyId: null, rekeyed: [], refused });
       return { ok: false, rekeyed: [], refused };
     }
-    const made = this.d.keys.create();
-    if (!made.ok) return { ok: false, rekeyed: [], refused: [...refused, ...eligible.map((agentId) => ({ agentId, why: `no key (${made.reason})` }))] };
+    const cur = this.d.keys.load();
+    const made = cur.ok ? cur : cur.reason === 'missing' ? this.d.keys.create() : cur;
+    if (!made.ok) {
+      this.alertUnreadableKey(made.reason);
+      return { ok: false, rekeyed: [], refused: [...refused, ...eligible.map((agentId) => ({ agentId, why: `no key (${made.reason})` }))] };
+    }
     // F5 (Jim, god d05408): the new key id is recorded in user-data only AFTER every eligible
     // agent's rekey line is written and fsynced. Until then the record keeps the old id, so every
     // ledger reads key-missing (read-only) and a retry is safe.
@@ -1733,17 +1938,24 @@ export class ClaimStore {
       });
       if (done) rekeyed.push(a); else { failed.push(a); refused.push({ agentId: a, why: 'the rekey append failed' }); }
     }
-    if (failed.length === 0) {
-      this.d.keyRecord.set(this.d.hiveRoot, made.keyId);
+    // Jim SHOULD 2: a failed record write is a refusal, never a throw. The lines stay written; the
+    // record still names the old key, so every ledger reads key-missing and a retry is safe (F5).
+    const recErr = failed.length === 0 ? this.recordKeyId(made.keyId, 'rekey') : 'skipped';
+    if (recErr === null) {
       this.key = made.key;
       this.keyMissing = false;
       this.alerted.delete('key-missing');
     } else {
+      // Jim SHOULD (98544096): whatever kept the key id from being recorded, NO ledger is rekeyed in
+      // effect: each still reads key-missing. A ledger whose line was written is reported as refused,
+      // never as rekeyed, so god and the Human are not told that a read-only ledger works.
+      const why = recErr === 'skipped' ? 'the rekey append of another ledger failed' : recErr;
+      for (const a of rekeyed) refused.push({ agentId: a, why: `not in effect: the key id was not recorded (${why}), retry the rekey` });
       this.keyMissing = true;
       for (const a of eligible) this.state.delete(a);
     }
-    this.log({ kind: 'claims-rekey', keyId: made.keyId, recorded: failed.length === 0, rekeyed, refused });
-    return { ok: refused.length === 0, keyId: made.keyId, rekeyed, refused };
+    this.log({ kind: 'claims-rekey', keyId: made.keyId, recorded: recErr === null, rekeyed: recErr === null ? rekeyed : [], written: rekeyed, refused });
+    return { ok: refused.length === 0, keyId: made.keyId, recorded: recErr === null, rekeyed: recErr === null ? rekeyed : [], refused };
   }
 
   /** The tail (head hash, last id, every id) when every line parses and every prev matches; else why not. */
@@ -1850,10 +2062,10 @@ export class ClaimStore {
     try { this.d.headAnchor?.set(this.d.hiveRoot, agentId, { head: cur?.head ?? '', lastId: cur?.lastId ?? '', pending: { head, lastId: ev.id } }); }
     catch (e) { this.log({ kind: 'claims-purge-failed', agentId, step: 'anchor', error: String(e).slice(0, 160) }); return { ok: false, error: 'the re-anchor could not be recorded; nothing was purged' }; }
     try {
-      nodeFs.rmSync(newDir, { recursive: true, force: true });
+      removePathLinkSafeSync(newDir);
       nodeFs.mkdirSync(newDir, { recursive: true });
       for (const [name, text] of files) writeDurable(join(newDir, name), text);
-      nodeFs.rmSync(old, { recursive: true, force: true });
+      removePathLinkSafeSync(old);
       nodeFs.renameSync(dir, old);
       nodeFs.renameSync(newDir, dir);
     } catch (e) {
@@ -1915,16 +2127,19 @@ export class ClaimStore {
     const fresh = `${dir}.purge-new`;
     const old = `${dir}.purge-old`;
     try {
+      // ELECTRON-RMSYNC-AGENT-WRITABLE-108: both names are in the agent's own folder, so either can
+      // be a junction an agent made. They are removed link-safe: a recursive rmSync under Electron
+      // would empty the folder the link points at, on any read of this agent's ledger.
       const hasDir = nodeFs.existsSync(dir), hasFresh = nodeFs.existsSync(fresh), hasOld = nodeFs.existsSync(old);
       // CL-W7 B1: only a swap main recorded (a pending re-anchor in user-data) is finished; a
       // purge-new/purge-old pair made by anything else is left alone, and the anchor check judges
       // the ledger as it is (a missing claims dir is a cut).
       const pending = !!this.d.headAnchor?.get(this.d.hiveRoot, agentId)?.pending;
       if (!hasDir && hasFresh && hasOld && pending) { nodeFs.renameSync(fresh, dir); this.rosterDirty(); this.log({ kind: 'claims-purge-finished', agentId }); }
-      else if (hasDir && hasFresh) { nodeFs.rmSync(fresh, { recursive: true, force: true }); this.log({ kind: 'claims-purge-dropped', agentId }); }
-      if (nodeFs.existsSync(dir) && hasOld) nodeFs.rmSync(old, { recursive: true, force: true });
+      else if (hasDir && hasFresh) { removePathLinkSafeSync(fresh); this.log({ kind: 'claims-purge-dropped', agentId }); }
+      if (nodeFs.existsSync(dir) && hasOld) removePathLinkSafeSync(old);
     } catch (e) {
-      this.log({ kind: 'claims-purge-failed', agentId, step: 'finish', error: String(e).slice(0, 160) });
+      this.logOnce(dir, { kind: 'claims-purge-failed', agentId, step: 'finish', error: String(e).slice(0, 160) });
     }
   }
 
@@ -1948,14 +2163,14 @@ export class ClaimStore {
     try {
       if (nodeFs.existsSync(dir)) return null;
       const tmp = `${dir}.tmp-${process.pid}`;
-      nodeFs.rmSync(tmp, { recursive: true, force: true });
+      removePathLinkSafeSync(tmp);
       nodeFs.mkdirSync(tmp, { recursive: true });
       for (const f of this.segments(agentId)) nodeFs.copyFileSync(f, join(tmp, basename(f)));
       nodeFs.renameSync(tmp, dir);
       this.log({ kind: 'claims-backup', agentId, day });
       return dir;
     } catch (e) {
-      this.log({ kind: 'claims-backup-failed', agentId, day, error: String(e).slice(0, 160) });
+      this.logOnce(dir, { kind: 'claims-backup-failed', agentId, day, error: String(e).slice(0, 160) });
       return null;
     }
   }

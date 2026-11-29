@@ -202,20 +202,20 @@ async function rig(t, provider) {
   const home = fs.mkdtempSync(path.join(JAIL, 'rig-'));
   const hive = new HiveManager(() => home, () => true);
   let server = null;
-  t.after(() => { try { server?.stop(); } catch { /* noop */ } hive.dispose(); fs.rmSync(home, { recursive: true, force: true }); });
+  t.after(async () => { try { server?.stop(); } catch { /* noop */ } hive.dispose(); await hive.drainReads(); fs.rmSync(home, { recursive: true, force: true }); });
   await hive.ensureAgent({ id: 'god-1', name: 'Michael', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: A, name: 'Dwight', provider, cwd: home });
   const reg = hive.registry.bind(hive);
   hive.registry = () => { const r0 = reg(); const r = { ...r0, agents: { ...r0.agents } }; r.agents[A] = { ...r.agents[A], provider }; return r; };
   const control = { takeSteer: () => null, shouldHalt: () => false, toolDecision: () => ({ deny: false }) };
-  const w = { calls: [], rows: [], mailBlocks: 0, over: {} };
+  const w = { calls: [], rows: [], mailBlocks: 0, over: {}, now: () => Date.now() };
   server = new HookServer(hive, () => null, () => ({ notifications: false }), control, undefined, () => null, () => {});
   server.setMailCoordination({ lifecycleActive: () => true, wakeIds: () => [], onEpochClosed: () => {}, onMailBlock: () => { w.mailBlocks++; } });
   const owed = new S.OwedStopContinue(0);
   server.setOwedStop({
     decide: (agentId, prov, segmentTools) => {
       w.calls.push({ agentId, prov, segmentTools });
-      const d = owed.decide(agentId, prov, undefined, segmentTools, Date.now(), Object.values(hive.mail.ledger(agentId).entries), () => clear(w.over));
+      const d = owed.decide(agentId, prov, undefined, segmentTools, w.now(), Object.values(hive.mail.ledger(agentId).entries), () => clear(w.over));
       if (d.row) w.rows.push(d.row);
       return d.reason;
     }
@@ -279,12 +279,32 @@ test('P1 HookServer: a tool-free segment goes through, after a block too', async
 });
 
 test('P1 HookServer: a legitimate wait or a human guard lets the Stop through', async (t) => {
-  for (const over of [{ heavyHolder: true }, { promptBlock: 'draft' }, { lastHumanInputAt: Date.now() }]) {
+  // FLAKE-CODEX-OWED-STOP-HUMAN-STAMP-EARLY: each rig's Stop is decided SLOW_RIG_MS later on the
+  // rig's own clock (w.now), so a slow rig is here on every run, whatever the machine's load.
+  // Each case builds its facts from that Stop's own time. A stamp taken once before the loop was
+  // over the 1500 ms guard by the third rig whenever the first two were slow (the red).
+  const SLOW_RIG_MS = 2_000;
+  const t0 = Date.now();
+  let at = t0;
+  const cases = [
+    ['heavy-holder', () => ({ heavyHolder: true })],
+    ['draft', () => ({ promptBlock: 'draft' })],
+    ['human-input', (stopAt) => ({ lastHumanInputAt: stopAt - 1_499 })],
+    // Control: a key just past the guard holds nothing back. It proves the rig's clock decides.
+    [null, (stopAt) => ({ lastHumanInputAt: stopAt - 1_500 })]
+  ];
+  for (const [why, over] of cases) {
     const w = await rig(t, 'codex');
-    w.over = over;
     await turnWithRequest(w);
     w.tool();
-    assert.notEqual(w.fire('Stop')?.decision, 'block', JSON.stringify(over));
+    at = Math.max(at, Date.now()) + SLOW_RIG_MS;
+    const stopAt = at;
+    w.now = () => stopAt;
+    w.over = over(stopAt);
+    const res = w.fire('Stop');
+    if (why === null) { assert.equal(res?.decision, 'block', 'a key 1500 ms before the Stop is past the guard'); continue; }
+    assert.notEqual(res?.decision, 'block', why);
+    assert.equal(w.rows.at(-1).why, why);
   }
 });
 

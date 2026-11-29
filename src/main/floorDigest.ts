@@ -13,9 +13,10 @@
  * `buildFloorDigest` and `decideGodWake` are pure; `FloorDigest` is the scheduler.
  */
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
-import { atomicWriteJson, renameWithRetry } from './atomicJson';
+import { atomicWriteJson, atomicWriteJsonAsync, atomicWriteTextAsync, readFileTracked, renameWithRetry } from './atomicJson';
 import type { BoardFlag } from '../shared/boardStale';
 import { firstOccurrenceById, type LedgerIssue } from '../shared/taskLedger';
 import { ageText } from '../shared/agentBadges';
@@ -27,12 +28,15 @@ export interface FloorDigestConfig {
   enabled: boolean;
   digestEveryMs: number;
   wakeBatchMs: number;
+  /** Wake god once while managed `_work` exceeds this non-following byte budget. */
+  scratchDiskBudgetBytes: number;
 }
 
 export const FLOOR_DIGEST_DEFAULTS: FloorDigestConfig = {
   enabled: true,
   digestEveryMs: 5 * 60_000,
-  wakeBatchMs: 10 * 60_000
+  wakeBatchMs: 10 * 60_000,
+  scratchDiskBudgetBytes: 200 * 1024 * 1024 * 1024
 };
 
 export const FLOOR_DIGEST_FILE = 'floor-digest.md';
@@ -40,7 +44,12 @@ export const DIGEST_WOKEN_FILE = 'digest-woken.json';
 /** The sender of a digest wake. NOT in SYSTEM_SENDERS: decisions are actionable mail. */
 export const DIGEST_SENDER = 'digest';
 
-export interface DecisionItem { id: string; cardId: string | null; line: string }
+export interface DecisionItem {
+  id: string; cardId: string | null; line: string;
+  /** WAKE-CODEX-MODAL-PROMPT-BLOCKS-108: god is woken for this item at once, not after the batch
+   *  window (an agent that takes no mail until someone answers its screen). */
+  urgent?: true;
+}
 
 export interface DigestAgent {
   id: string;
@@ -63,6 +72,19 @@ export interface DigestQuietStall { agentId: string; name?: string; count: numbe
 export interface DigestWakeStall { agentId: string; name?: string; why: string; inboxIds: number; since: number }
 /** WAKE-STUCK-REFUSAL-ESCALATE: a run of identical refused settles on one terminal incarnation (refusedSettleWatch.ts). */
 export interface DigestRefusedSettle extends RefusedStall { name?: string }
+/** WAKE-CODEX-MODAL-PROMPT-BLOCKS-108: a Codex popup that has stayed on an agent's screen
+ *  (codexPopupWatch.ts). `text` is the popup in one bounded line. */
+export interface DigestCodexPopup { agentId: string; name?: string; incarnation: number | null; text: string; since: number }
+
+/** One item per popup on one incarnation (its id carries both and when it was first read). It only
+ *  tells god: the harness never answers a popup, and the line says so. */
+export function codexPopupItem(p: DigestCodexPopup, now: number): DecisionItem {
+  const who = p.name ?? p.agentId;
+  return {
+    id: `codex-popup:${p.agentId}:${p.incarnation ?? '?'}:${p.since}`, cardId: null, urgent: true,
+    line: `${who}: Codex has had a popup up for ${ageText(now - p.since)}: "${p.text}" - ${who} takes no mail and every automatic wake is refused until someone answers it; the harness typed nothing and chose nothing (god: term read ${p.agentId}, then decide the answer)`
+  };
+}
 
 /** REQUESTS-AUTO-190: an ask the backstop closed (hive.autoCloseStaleObligations writes them). */
 export interface DigestBackstopClosed { agentId: string; from: string; id: string; subject: string; at: number }
@@ -71,12 +93,19 @@ export const ASKS_BACKSTOP_FILE = 'asks-backstop.json';
 export const ASKS_BACKSTOP_KEEP = 200;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+function parseBackstopClosed(text: string): DigestBackstopClosed[] {
+  const s = JSON.parse(text) as { closed?: unknown };
+  return Array.isArray(s?.closed) ? s.closed.filter((c): c is DigestBackstopClosed => !!c && typeof c === 'object'
+    && typeof (c as DigestBackstopClosed).id === 'string' && typeof (c as DigestBackstopClosed).at === 'number') : [];
+}
+
 export function readBackstopClosed(root: string): DigestBackstopClosed[] {
-  try {
-    const s = JSON.parse(readFileSync(join(root, 'state', ASKS_BACKSTOP_FILE), 'utf8')) as { closed?: unknown };
-    return Array.isArray(s?.closed) ? s.closed.filter((c): c is DigestBackstopClosed => !!c && typeof c === 'object'
-      && typeof (c as DigestBackstopClosed).id === 'string' && typeof (c as DigestBackstopClosed).at === 'number') : [];
-  } catch { return []; }
+  try { return parseBackstopClosed(readFileSync(join(root, 'state', ASKS_BACKSTOP_FILE), 'utf8')); } catch { return []; }
+}
+
+/** LAG-MAIN-SYNC-REMAINDER-108: the digest run's read, off the main thread. */
+export async function readBackstopClosedAsync(root: string): Promise<DigestBackstopClosed[]> {
+  try { return parseBackstopClosed(await readFileTracked(join(root, 'state', ASKS_BACKSTOP_FILE), 'utf8')); } catch { return []; }
 }
 
 export function recordBackstopClosed(root: string, add: readonly DigestBackstopClosed[], now: number): void {
@@ -93,12 +122,19 @@ export interface DigestFlaggedForHuman { agentId: string; name?: string; card: s
 export const NEEDS_HUMAN_FLAGGED_FILE = 'needs-human-flagged.json';
 export const NEEDS_HUMAN_FLAGGED_KEEP = 200;
 
+function parseFlaggedForHuman(text: string): DigestFlaggedForHuman[] {
+  const s = JSON.parse(text) as { flagged?: unknown };
+  return Array.isArray(s?.flagged) ? s.flagged.filter((c): c is DigestFlaggedForHuman => !!c && typeof c === 'object'
+    && typeof (c as DigestFlaggedForHuman).id === 'string' && typeof (c as DigestFlaggedForHuman).at === 'number') : [];
+}
+
 export function readFlaggedForHuman(root: string): DigestFlaggedForHuman[] {
-  try {
-    const s = JSON.parse(readFileSync(join(root, 'state', NEEDS_HUMAN_FLAGGED_FILE), 'utf8')) as { flagged?: unknown };
-    return Array.isArray(s?.flagged) ? s.flagged.filter((c): c is DigestFlaggedForHuman => !!c && typeof c === 'object'
-      && typeof (c as DigestFlaggedForHuman).id === 'string' && typeof (c as DigestFlaggedForHuman).at === 'number') : [];
-  } catch { return []; }
+  try { return parseFlaggedForHuman(readFileSync(join(root, 'state', NEEDS_HUMAN_FLAGGED_FILE), 'utf8')); } catch { return []; }
+}
+
+/** LAG-MAIN-SYNC-REMAINDER-108: the digest run's read, off the main thread. */
+export async function readFlaggedForHumanAsync(root: string): Promise<DigestFlaggedForHuman[]> {
+  try { return parseFlaggedForHuman(await readFileTracked(join(root, 'state', NEEDS_HUMAN_FLAGGED_FILE), 'utf8')); } catch { return []; }
 }
 
 export function recordFlaggedForHuman(root: string, add: readonly DigestFlaggedForHuman[], now: number): void {
@@ -118,12 +154,14 @@ export interface FloorDigestInput {
   quietStalls?: DigestQuietStall[];
   wakeStalls?: DigestWakeStall[];
   refusedSettles?: DigestRefusedSettle[];
+  codexPopups?: DigestCodexPopup[];
   mirrorOff?: DigestMirrorOff | null;
   messageBox?: DigestMessageBox[];
   floorStall?: DigestFloorStall | null;
   /** HIVE-DWIGHT-BG-REINVOKE: the floor hold god set (floorHold.ts), shown under the title. */
   floorHold?: FloorHold | null;
   modelHooks?: DigestModelHooks[];
+  scratchDisk?: { bytes: number; measuredAt: number; budgetBytes: number } | null;
   tasks: unknown;
   meta: Record<string, { statusSince: number; statusSinceExact?: boolean } | undefined>;
   flags: BoardFlag[];
@@ -133,19 +171,24 @@ export interface FloorDigestInput {
 }
 
 const day = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
+const diskBytes = (n: number): string => n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(1)} GiB` : `${Math.ceil(n / 1024 ** 2)} MiB`;
 
 export { ageText };
 
 /** The decision items: decision flags, plus every ledger ERROR (a duplicate id, an unknown
  *  status), which only god can fix by hand. A STALE item's id carries the day, so it
  *  re-arms once a day while the card stays stale. */
-export function decisionItems(flags: readonly BoardFlag[], ledgerIssues: readonly LedgerIssue[], now: number, heldWakes: readonly DigestHeldWake[] = [], silentTurns: readonly SilentTurn[] = [], quietStalls: readonly DigestQuietStall[] = [], wakeStalls: readonly DigestWakeStall[] = [], refusedSettles: readonly DigestRefusedSettle[] = []): DecisionItem[] {
+export function decisionItems(flags: readonly BoardFlag[], ledgerIssues: readonly LedgerIssue[], now: number, heldWakes: readonly DigestHeldWake[] = [], silentTurns: readonly SilentTurn[] = [], quietStalls: readonly DigestQuietStall[] = [], wakeStalls: readonly DigestWakeStall[] = [], refusedSettles: readonly DigestRefusedSettle[] = [], codexPopups: readonly DigestCodexPopup[] = []): DecisionItem[] {
   const items: DecisionItem[] = [];
+  // WAKE-CODEX-MODAL-PROMPT-BLOCKS-108: a popup is the cause of that agent's refused wakes, so it is
+  // the agent's one item (first, and named) and its wake-stall and refused-settle items are dropped.
+  const popped = new Set(codexPopups.map((p) => p.agentId));
+  for (const p of codexPopups) items.push(codexPopupItem(p, now));
   // One item per stall run (its id carries when the run began). A hold or a never-quiet terminal
   // already has its own item below, with what to do about it: one decision per agent, not two.
   const covered = new Set([...heldWakes.map((h) => h.agentId), ...quietStalls.map((q) => q.agentId)]);
   for (const s of wakeStalls) {
-    if (covered.has(s.agentId) || s.why === 'held-interfered') continue;
+    if (covered.has(s.agentId) || popped.has(s.agentId) || s.why === 'held-interfered') continue;
     const who = s.name ?? s.agentId;
     items.push({
       id: `wake-stall:${s.agentId}:${s.since}`, cardId: null,
@@ -157,7 +200,7 @@ export function decisionItems(flags: readonly BoardFlag[], ledgerIssues: readonl
   // with a hold, a never-quiet terminal or a wake stall already has its item: one decision, not two.
   const stalled = new Set(wakeStalls.map((s) => s.agentId));
   for (const r of refusedSettles) {
-    if (covered.has(r.agentId) || stalled.has(r.agentId)) continue;
+    if (covered.has(r.agentId) || popped.has(r.agentId) || stalled.has(r.agentId)) continue;
     items.push({
       id: `wake-refusal-stuck:${r.agentId}:${r.incarnation}:${r.since}`, cardId: null,
       line: refusedStallLine(r, r.name ?? r.agentId, now)
@@ -289,7 +332,12 @@ export function buildFloorDigest(input: FloorDigestInput): { markdown: string; d
     const raw = Array.isArray(t) ? t : (t && typeof t === 'object' && Array.isArray((t as { tasks?: unknown }).tasks)) ? (t as { tasks: unknown[] }).tasks : [];
     return firstOccurrenceById(raw.filter((c): c is Card => !!c && typeof c === 'object' && typeof (c as { id?: unknown }).id === 'string'), (c) => c.id);
   })();
-  const items = decisionItems(input.flags, input.ledgerIssues, now, input.heldWakes ?? [], input.silentTurns ?? [], input.quietStalls ?? [], input.wakeStalls ?? [], input.refusedSettles ?? []);
+  const items = decisionItems(input.flags, input.ledgerIssues, now, input.heldWakes ?? [], input.silentTurns ?? [], input.quietStalls ?? [], input.wakeStalls ?? [], input.refusedSettles ?? [], input.codexPopups ?? []);
+  const disk = input.scratchDisk;
+  if (disk && disk.bytes > disk.budgetBytes) items.unshift({
+    id: `scratch-disk:${disk.budgetBytes}`, cardId: null,
+    line: `managed _work uses ${diskBytes(disk.bytes)} (budget ${diskBytes(disk.budgetBytes)}, measured ${ageText(now - disk.measuredAt)} ago) - reclaim/review scratch trees`
+  });
   if (input.floorStall) items.unshift(floorStallItem(input.floorStall, now));
   if (input.mirrorOff) items.unshift(mirrorOffItem(input.mirrorOff, now));
   for (const m of input.messageBox ?? []) items.push(messageBoxItem(m, now));
@@ -304,6 +352,8 @@ export function buildFloorDigest(input: FloorDigestInput): { markdown: string; d
   const who = (c: Card): string => (typeof c.assignee === 'string' && c.assignee && c.assignee !== 'unassigned' ? c.assignee : 'unassigned');
   const out: string[] = [`# Floor digest`, '', `_Written by the harness at ${new Date(now).toISOString()}. Zero model tokens; do not edit._`, ''];
   if (input.floorHold) out.push(`**${floorHoldWords(input.floorHold, now)}**`, '');
+
+  if (disk) out.push(`_Managed _work disk: ${diskBytes(disk.bytes)} / ${diskBytes(disk.budgetBytes)} (non-following scan, ${ageText(now - disk.measuredAt)} ago)._`, '');
 
   out.push('## Decisions needed', '');
   if (items.length === 0) out.push('None.');
@@ -359,7 +409,7 @@ export function buildFloorDigest(input: FloorDigestInput): { markdown: string; d
   if (input.agents.length === 0) out.push('No agents.');
   for (const a of input.agents) {
     const state = a.onHold ? 'on hold' : a.liveness?.classification ? a.liveness.classification.toLowerCase() : 'unknown';
-    const hold = a.liveness?.reason === 'operator-hold' ? ' (on hold)' : '';
+    const hold = a.liveness?.reason === 'operator-hold' ? ' (on hold)' : a.liveness?.reason === 'screen-popup' ? ' (a Codex popup is waiting for an answer)' : '';
     out.push(`- ${a.name ?? a.id} (${a.id}): ${state}${hold}; ${a.inboxBacklog ?? 0} message(s) waiting`);
   }
   out.push('');
@@ -407,7 +457,14 @@ export function decideGodWake(items: readonly DecisionItem[], state: WakeState, 
   const fresh = items.filter((i) => !(i.id in woken));
   if (fresh.length === 0) return { wake: [], state: { woken, pendingSince: null } };
   const since = state.pendingSince ?? now;
-  if (now - since < wakeBatchMs) return { wake: [], state: { woken, pendingSince: since } };
+  if (now - since < wakeBatchMs) {
+    // WAKE-CODEX-MODAL-PROMPT-BLOCKS-108: an urgent item does not wait out the window. Only the
+    // urgent ones go now; the rest keep the window they were already in.
+    const urgent = fresh.filter((i) => i.urgent === true);
+    if (urgent.length === 0) return { wake: [], state: { woken, pendingSince: since } };
+    for (const i of urgent) woken[i.id] = now;
+    return { wake: urgent, state: { woken, pendingSince: urgent.length < fresh.length ? since : null } };
+  }
   for (const i of fresh) woken[i.id] = now;
   return { wake: fresh, state: { woken, pendingSince: null } };
 }
@@ -439,6 +496,8 @@ export interface FloorDigestHost {
   wakeStalls?(): DigestWakeStall[];
   /** WAKE-STUCK-REFUSAL-ESCALATE: runs of identical refused settles. Optional. */
   refusedSettles?(): DigestRefusedSettle[];
+  /** WAKE-CODEX-MODAL-PROMPT-BLOCKS-108: Codex popups that have stayed up. Optional. */
+  codexPopups?(): DigestCodexPopup[];
   /** MIRROR-STARTUP-196: the terminal mirrors' auto-off, while it lasts. Optional. */
   mirrorOff?(): DigestMirrorOff | null;
   /** GTC M3: the Human's message-box sends that need a look (the last hour). Optional. */
@@ -449,6 +508,8 @@ export interface FloorDigestHost {
   floorHold?(): FloorHold | null;
   /** RULE-FIX-HOOK-NO-MODEL: model-invoking hooks in files Guppy does not own. Optional. */
   modelHooks?(): DigestModelHooks[];
+  /** Async scratch scanner's cached result; reading it is always main-thread cheap. */
+  scratchDisk?(): { bytes: number; measuredAt: number } | null;
   send(msg: { to: string; act: 'inform'; subject: string; body: string }, from: string): void;
   appendLog(row: Record<string, unknown>): void;
 }
@@ -463,6 +524,12 @@ export function writeTextAtomic(p: string, text: string): void {
 export class FloorDigest {
   private timer: ReturnType<typeof setInterval> | null = null;
   private lastMarkdownBody = '';
+  /** LAG-MAIN-SYNC-REMAINDER-108: runs are async and go one at a time, each after the one before
+   *  it, so a run always reads the woken state the last one saved (a flag change, the timer and
+   *  the mirror guard can all ask in the same turn, and god must be woken once). */
+  private chain: Promise<unknown> = Promise.resolve();
+  /** Raised by stop(): a run asked for before it writes nothing and wakes nobody. */
+  private gen = 0;
 
   constructor(
     private readonly host: FloorDigestHost,
@@ -474,18 +541,31 @@ export class FloorDigest {
     return this.host.fleetSnapshot ? fleetAgentsFromSnapshot(this.host.fleetSnapshot()) : readFleetAgents(root);
   }
 
-  private loadState(root: string): WakeState {
+  private async loadState(root: string): Promise<WakeState> {
     try {
-      const s = JSON.parse(readFileSync(join(root, 'state', DIGEST_WOKEN_FILE), 'utf8')) as WakeState;
+      const s = JSON.parse(await readFileTracked(join(root, 'state', DIGEST_WOKEN_FILE), 'utf8')) as WakeState;
       if (s && typeof s.woken === 'object' && s.woken) return { woken: s.woken, pendingSince: typeof s.pendingSince === 'number' ? s.pendingSince : null };
     } catch { /* first run */ }
     return { woken: {}, pendingSince: null };
   }
 
-  /** Build and write the digest, then wake god if the policy says so. Returns what it sent. */
-  run(): DecisionItem[] {
+  /** Build and write the digest, then wake god if the policy says so. Resolves with what it sent.
+   *  Every read and write of a hive file is async: a run used to hold the main thread for three
+   *  reads and two temp-file writes (2966 ms on a busy disk, 1.1.107). */
+  run(): Promise<DecisionItem[]> {
+    const gen = this.gen;
+    const p = this.chain.then(() => this.runOnce(gen));
+    this.chain = p.catch(() => undefined);
+    return p;
+  }
+
+  private async runOnce(gen: number): Promise<DecisionItem[]> {
+    const live = (): boolean => gen === this.gen;
     const root = this.host.root();
-    if (!root || !this.cfg().enabled) return [];
+    if (!live() || !root || !this.cfg().enabled) return [];
+    const [backstopClosed, flaggedForHuman] = await Promise.all([readBackstopClosedAsync(root), readFlaggedForHumanAsync(root)]);
+    if (!live()) return [];
+    // The floor's own state is read after the files, in one turn with the build: nothing is stale.
     const now = this.now();
     const { markdown, decisionItems: items } = buildFloorDigest({
       tasks: this.host.tasks(), meta: this.host.taskMeta(), flags: this.host.flags(),
@@ -495,21 +575,25 @@ export class FloorDigest {
       quietStalls: (() => { try { return this.host.quietStalls?.() ?? []; } catch { return []; } })(),
       wakeStalls: (() => { try { return this.host.wakeStalls?.() ?? []; } catch { return []; } })(),
       refusedSettles: (() => { try { return this.host.refusedSettles?.() ?? []; } catch { return []; } })(),
+      codexPopups: (() => { try { return this.host.codexPopups?.() ?? []; } catch { return []; } })(),
       mirrorOff: (() => { try { return this.host.mirrorOff?.() ?? null; } catch { return null; } })(),
       messageBox: (() => { try { return this.host.messageBox?.() ?? []; } catch { return []; } })(),
       floorStall: (() => { try { return this.host.floorStall?.() ?? null; } catch { return null; } })(),
       floorHold: (() => { try { return this.host.floorHold?.() ?? null; } catch { return null; } })(),
       modelHooks: (() => { try { return this.host.modelHooks?.() ?? []; } catch { return []; } })(),
-      backstopClosed: readBackstopClosed(root),
-      flaggedForHuman: readFlaggedForHuman(root)
+      scratchDisk: (() => { try { const d = this.host.scratchDisk?.() ?? null; return d ? { ...d, budgetBytes: this.cfg().scratchDiskBudgetBytes } : null; } catch { return null; } })(),
+      backstopClosed,
+      flaggedForHuman
     });
     // The timestamp line changes every run; rewrite the file only when the content did.
     const body = markdown.split('\n').filter((l) => !l.startsWith('_Written by the harness')).join('\n');
     if (body !== this.lastMarkdownBody) {
-      try { writeTextAtomic(join(root, FLOOR_DIGEST_FILE), markdown); this.lastMarkdownBody = body; }
+      try { if (await atomicWriteTextAsync(join(root, FLOOR_DIGEST_FILE), markdown, live)) this.lastMarkdownBody = body; }
       catch (e) { this.host.appendLog({ kind: 'floor-digest-write-failed', error: String(e).slice(0, 300) }); }
     }
-    const before = this.loadState(root);
+    if (!live()) return [];
+    const before = await this.loadState(root);
+    if (!live()) return [];
     const { wake, state } = decideGodWake(items, before, now, this.cfg().wakeBatchMs);
     if (wake.length > 0) {
       // Jim: act INFORM. A request from 'digest' left god a reply obligation nobody could
@@ -518,7 +602,8 @@ export class FloorDigest {
       this.host.appendLog({ kind: 'floor-digest-wake', items: wake.map((i) => i.id) });
     }
     if (JSON.stringify(state) !== JSON.stringify(before)) {
-      try { mkdirSync(join(root, 'state'), { recursive: true }); atomicWriteJson(join(root, 'state', DIGEST_WOKEN_FILE), state); }
+      // Not withdrawn by a stop: the wake above is sent, and the state is what says so.
+      try { await mkdir(join(root, 'state'), { recursive: true }); await atomicWriteJsonAsync(join(root, 'state', DIGEST_WOKEN_FILE), state); }
       catch (e) { this.host.appendLog({ kind: 'floor-digest-write-failed', error: String(e).slice(0, 300) }); }
     }
     return wake;
@@ -526,7 +611,7 @@ export class FloorDigest {
 
   start(): void {
     this.stop();
-    const tick = (): void => { try { this.run(); } catch (e) { try { this.host.appendLog({ kind: 'floor-digest-error', error: String(e).slice(0, 300) }); } catch { /* noop */ } } };
+    const tick = (): void => { void this.run().catch((e) => { try { this.host.appendLog({ kind: 'floor-digest-error', error: String(e).slice(0, 300) }); } catch { /* noop */ } }); };
     tick();
     this.timer = setInterval(tick, this.cfg().digestEveryMs);
     this.timer.unref?.();
@@ -534,6 +619,7 @@ export class FloorDigest {
 
   stop(): void {
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    this.gen++;
     this.lastMarkdownBody = '';
   }
 }

@@ -14,10 +14,12 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const { spawn } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
+const { nodeEnv } = require('../tools/node-env.cjs');
 const { createSandbox, removeSandbox } = require('../electron-harness/run.cjs');
 const { rigEnv } = require('./isolation.cjs');
 const own = require('../tools/own-procs.cjs');
+const { psEnv } = require('../tools/ps-env.cjs');
 
 const HOST = path.join(__dirname, 'rig-host.cjs');
 const BAD_ENV = /^(HIVE_|AGENT_|MEMORY_|MUNDER_|CTH_|KG_|MD_SLACK_|CLAUDE)/i;
@@ -51,6 +53,27 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const SLOW_STUB_MS = Number(process.env.RIG_SLOW_STUB_MS || 0);
 const slowed = (s) => (SLOW_STUB_MS > 0 ? { ...s, scenario: { ...(s.scenario || {}), slowStubMs: SLOW_STUB_MS } } : s);
 
+/** The text for one finished read. Get-WinEvent with no matching event exits 1 with empty stdout and stderr: that is "nothing",
+ *  not a failure. Any other failure keeps its first error line. */
+function eventLogReport(err, stdout, stderr) {
+  const t = String(stdout || '').trim();
+  if (t) return 'application event log, last 60 s:\n' + t;
+  const none = 'application event log, last 60 s: nothing for electron.exe or this pid';
+  if (!err || (err.code === 1 && !String(stderr || '').trim())) return none;
+  return none + ' (' + String(err.message).split('\n')[0] + ')';
+}
+/** F3-RIGHOST: on a -1 exit only, the Application event log's last 60 s for electron.exe or the host pid (WER, loader,
+ *  AV). Best effort: never throws, bounded by its own 15 s timeout (killSignal ends the one pid; Get-WinEvent starts no
+ *  children), windowsHide, and awaited before the reject so no process outlives it. Not Windows: an empty string. */
+function applicationEventLog(pid) {
+  if (process.platform !== 'win32') return Promise.resolve('');
+  const cmd = `Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddSeconds(-60)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -like '*electron.exe*' -or $_.Message -like '*${pid}*' } | Select-Object -First 5 | ForEach-Object { $m = $_.Message.Replace([string][char]13, ' ').Replace([string][char]10, ' '); if ($m.Length -gt 300) { $m = $m.Substring(0, 300) }; '{0} id={1} {2}: {3}' -f $_.TimeCreated.ToString('o'), $_.Id, $_.ProviderName, $m }`;
+  return new Promise((resolve) => {
+    try {
+      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], { env: psEnv(), windowsHide: true, timeout: 15_000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 }, (err, stdout, stderr) => resolve(eventLogReport(err, stdout, stderr)));
+    } catch (e) { resolve('application event log: not read (' + String(e.message).split('\n')[0] + ')'); }
+  });
+}
 function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
 /** Kill a process the rig started, with its tree. `rec` = { pid, bornMs }. TEST-GLOB-PID-RECYCLE: on win32 only
  *  while the pid is still that process (birth within own-procs' slack) and only its own tree (each child
@@ -84,24 +107,37 @@ class Rig {
 
   async boot(timeoutMs = 45_000) {
     const env = scrubbedEnv(this.sandbox);
-    this.child = spawn(process.execPath, [HOST, '--sandbox', this.sandbox, '--parent', String(process.pid)], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    this.child = spawn(process.execPath, [HOST, '--sandbox', this.sandbox, '--parent', String(process.pid)], { env: nodeEnv(env), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     const child = this.child;
     child.rec = { pid: child.pid, bornMs: Date.now() };
     this.hostRecs.push(child.rec);
     this.exited = new Promise((r) => child.on('exit', (code, sig) => r({ code, sig })));
     const ready = await new Promise((resolve, reject) => {
-      let out = '';
+      let out = '', outBytes = 0, errBytes = 0, exitInfo = null, isReady = false;
       const timer = setTimeout(() => reject(new Error(`rig host did not start in ${timeoutMs} ms\n${out}\n${this.log}`)), timeoutMs);
       child.stdout.setEncoding('utf8');
       child.stderr.setEncoding('utf8');
-      child.stderr.on('data', (d) => { this.log = (this.log + d).slice(-20_000); });
+      child.stderr.on('data', (d) => { errBytes += d.length; this.log = (this.log + d).slice(-20_000); });
       child.stdout.on('data', (d) => {
+        outBytes += d.length;
         out += d;
         this.log = (this.log + d).slice(-20_000);
         const at = out.indexOf('__RIG_READY__');
-        if (at >= 0 && out.indexOf('\n', at) > 0) { clearTimeout(timer); resolve(JSON.parse(out.slice(at + 13, out.indexOf('\n', at)))); }
+        if (at >= 0 && out.indexOf('\n', at) > 0) { isReady = true; clearTimeout(timer); resolve(JSON.parse(out.slice(at + 13, out.indexOf('\n', at)))); }
       });
-      child.on('exit', (code) => { clearTimeout(timer); reject(new Error(`rig host exited (${code}) before it was ready\n${this.log}`)); });
+      // FLAKE-MAILRIG-F3-RIGHOST-STARTUP-EXIT-108: the code and signal are taken at 'exit', but the message is built at
+      // 'close', once both pipes have ended: 'exit' can fire before the last stderr/stdout data arrives, so an empty
+      // log at 'exit' does not prove the host wrote nothing. The 45 s timer stays armed until then (no new bound).
+      child.on('exit', (code, sig) => { exitInfo = { code, sig, atMs: Date.now() - child.rec.bornMs }; });
+      child.on('close', async (code, sig) => {
+        if (isReady) return;
+        const x = exitInfo || { code, sig, atMs: Date.now() - child.rec.bornMs };
+        const others = this.hostRecs.filter((r) => r !== child.rec && pidAlive(r.pid)).length;
+        const diag = `rig host diag: signal=${x.sig} exit ${x.atMs} ms after spawn, pid ${child.pid}, stdout ${outBytes} B, stderr ${errBytes} B, execPath ${process.execPath}, free ${Math.round(os.freemem() / 1048576)}/${Math.round(os.totalmem() / 1048576)} MB, uptime ${Math.round(os.uptime())} s, other hosts with pid alive (may be reused) ${others}`;
+        const ev = (x.code === 4294967295 || x.code === -1) ? await applicationEventLog(child.pid) : '';
+        clearTimeout(timer);
+        reject(new Error(`rig host exited (${x.code}) before it was ready\n${diag}${ev ? '\n' + ev : ''}\n${this.log}`));
+      });
     });
     this.port = ready.port;
     this.info = ready;
@@ -221,15 +257,45 @@ class Rig {
     }
     const diags = await call('diags', {});
     lines.push('wake: ' + (Array.isArray(diags) ? diags : []).filter((d) => d.agentId === agentId && !['enter', 'facts', 'schedule'].includes(d.stage)).map((d) => `${d.stage}:${d.why ?? d.outcome ?? d.event ?? ''}`).join(' '));
+    // FLAKE-MAILRIG-C4-BOOT-SENTINEL-108: a PTY exit is named with its code and times, and the stub's pid.
+    const exits = (Array.isArray(diags) ? diags : []).filter((d) => d.agentId === agentId && d.stage === 'pty-exit');
+    if (exits.length) lines.push(this.exitFacts(agentId, exits[exits.length - 1]));
     const pt = await call('ptyTrace', { id: agentId });
     if (pt && !pt.error) lines.push(`pty: last output ${pt.lastOutputSim ? pt.sim - pt.lastOutputSim : 'never'} ms ago on the simulated clock (real: ${pt.lastOutputReal - pt.clockMovedReal} ms after the clock last moved); after the boot sentinel: ${pt.chunks.length ? pt.chunks.map((c) => `${pt.sim - c.sim} ms ago ${c.bytes}b ${JSON.stringify(c.head)}`).join(' ; ') : 'nothing'}`);
     const outs = await call('outcomes', {});
     for (const o of (Array.isArray(outs) ? outs : [])) if (o.agentId === agentId) lines.push('outcome ' + o.cls + ' ' + JSON.stringify(o.outcome));
     for (const r of this.transcript(agentId)) {
       if (r.kind === 'hook') lines.push(`stub hook ${r.event} transport=${r.transport} exit=${r.exit} ms=${r.ms ?? null} t=${r.t ?? null} response=${r.response ? JSON.stringify(r.response).slice(0, 120) : null}`);
-      else if (['prompt', 'context', 'turn-end', 'cue', 'exit', 'host-gone'].includes(r.kind)) lines.push(`stub ${r.kind} ${JSON.stringify({ t: r.t, event: r.event, ids: r.ids, how: r.how, cue: r.cue?.cue })}`);
+      else if (r.kind === 'hook-start') lines.push(`stub hook-start ${r.event} t=${r.t ?? null}`);
+      else if (r.kind === 'pty-input') lines.push(`stub pty-input t=${r.t ?? null} ${JSON.stringify(String(r.data ?? '').slice(0, 40))}`);
+      else if (['prompt', 'context', 'turn-end', 'cue', 'exit', 'host-gone'].includes(r.kind)) lines.push(`stub ${r.kind} ${JSON.stringify({ t: r.t, event: r.event, ids: r.ids, how: r.how, cue: r.cue?.cue, code: r.code })}`);
     }
     return lines.join('\n');
+  }
+
+  /**
+   * FLAKE-MAILRIG-C4-BOOT-SENTINEL-108: one line for a PTY exit, with what is needed to match it
+   * against an outside kill: the exit code the host's exit handler got (none when the host itself
+   * tore the PTY down), the exit time in real ms, and the stub's pid with its start time. The
+   * CreationDate is read from the process table only while the pid is alive (a PTY can end with its
+   * stub still running); for a dead pid the line says so and gives `born`, the stub's own start
+   * time (own-procs: at or a little after its CreationDate).
+   */
+  exitFacts(agentId, row) {
+    const iso = (ms) => (Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : 'unknown');
+    const num = (name) => { try { return Number(fs.readFileSync(path.join(this.stubDir(agentId), name), 'utf8')); } catch { return 0; } };
+    const pid = num('pid');
+    const born = num('born');
+    const alive = pid > 0 && pidAlive(pid);
+    let created = 'not readable (the pid is gone)';
+    if (alive) {
+      try {
+        const now = own.lookupPids([pid])[0];
+        created = now ? `${now.created} (${iso(now.created)}, ${now.name})` : 'not readable (no process table row)';
+      } catch (e) { created = `not readable (${String(e.message).split('\n')[0].slice(0, 160)})`; }
+    }
+    const code = row.exitCode === null || row.exitCode === undefined ? 'none (torn down by the host, not by its own exit)' : row.exitCode;
+    return `pty-exit: exit code ${code}; at ${row.real ?? 'unknown'} (${iso(row.real)}) real, ${row.at} on the simulated clock; ${row.ptyId}; stub pid ${pid || 'unknown'} ${alive ? 'ALIVE' : 'gone'}; CreationDate ${created}; born ${born || 'unknown'} (${iso(born)}) by the stub's own clock`;
   }
 
   // ——— the fake CLIs ———
@@ -239,6 +305,38 @@ class Rig {
   cue(agentId, cue) {
     fs.mkdirSync(this.stubDir(agentId), { recursive: true });
     fs.appendFileSync(path.join(this.stubDir(agentId), 'control.jsonl'), `${JSON.stringify(cue)}\n`);
+  }
+
+  /**
+   * MAIL-RIG-G1-NO-ECHO-108: hold until the rig SCREEN covers what the host wrote to this agent's
+   * PTY. The screen is the stub's composer as of the newest echo the host's stream has delivered
+   * (rig-host screenDraft), so a look taken before that echo reads the composer of BEFORE the keys
+   * (the empty one) as a valid reading. Two events, in order: the stub's newest composer entry
+   * satisfies `has(draft)` (it has read the keys), and the host has received that entry's echo.
+   * A wait on the events, never on the clock: a starved stub or a late echo is waited out, and a
+   * give-up names which of the two was missing, with the stub's input rows and their times.
+   */
+  async screenCovers(agentId, has, what) {
+    const state = async () => {
+      let comp = null;
+      try { comp = JSON.parse(fs.readFileSync(path.join(this.stubDir(agentId), 'composer.json'), 'utf8')); } catch { comp = null; }
+      const shown = comp && Array.isArray(comp.shown) ? comp.shown : [];
+      const newest = shown.reduce((a, s) => (!a || s.seq > a.seq ? s : a), null);
+      const pt = await this.call('ptyTrace', { id: agentId });
+      return { newest, echoSeen: pt.echoSeen, real: pt.real, lastOutputReal: pt.lastOutputReal };
+    };
+    return waitFor(async () => {
+      const s = await state();
+      return !!s.newest && has(s.newest.draft) && s.echoSeen >= s.newest.seq;
+    }, {
+      what: `${agentId}'s screen to cover ${what}`,
+      diag: async () => {
+        const s = await state();
+        const read = !!s.newest && has(s.newest.draft);
+        const inputs = this.transcript(agentId).filter((r) => r.kind === 'pty-input').map((r) => ({ t: r.t, data: r.data }));
+        return `${read ? 'the stub read the keys but its echo never reached the host' : 'the stub never read the keys'}: ${JSON.stringify(s)}; stub pty-input rows (${inputs.length}): ${JSON.stringify(inputs)}`;
+      },
+    });
   }
 
   transcript(agentId) {
@@ -277,10 +375,18 @@ class Rig {
    * delivered after setup's 40 s advance (seen under full-suite load) was stamped "now" and the
    * first reconcile beat refused the wake as lifecycle-unknown-not-quiescent. The timeout is a
    * failure (with diagnostics), never a pass.
+   *
+   * FLAKE-MAILRIG-C4-BOOT-SENTINEL-108: a PTY that EXITED during boot is a failure too, at once.
+   * The host forgets a PTY at its exit, so bootSeen is false from then on (also when the sentinel
+   * did arrive first) and the wait could only run out its 60 s. `stop` is asked only after a
+   * bootSeen that was not true, so it can never turn a failure into a pass.
    */
   async settleBoot(ids) {
     for (const id of ids) {
-      await waitFor(() => this.call('bootSeen', { id }), { what: `${id}'s boot-complete sentinel in the host's PTY stream`, timeoutMs: 60_000, intervalMs: 50, diag: () => this.diagnose(id) });
+      await waitFor(() => this.call('bootSeen', { id }), {
+        what: `${id}'s boot-complete sentinel in the host's PTY stream`, timeoutMs: 60_000, intervalMs: 50, diag: () => this.diagnose(id),
+        stop: async () => ((await this.call('hasPty', { id }, 5_000)) === false ? `${id}'s PTY exited during boot, so its boot-complete sentinel can no longer arrive` : null),
+      });
     }
   }
 
@@ -483,22 +589,32 @@ async function startRig(t) {
   return rig;
 }
 
-/** Poll `fn` until it returns a truthy value; fail naming `what` after `timeoutMs`. */
-async function waitFor(fn, { timeoutMs = 20_000, intervalMs = 60, what = 'condition', diag = null } = {}) {
+/**
+ * Poll `fn` until it returns a truthy value; fail naming `what` after `timeoutMs`.
+ * `stop` (optional, async): asked after each poll that did not hold; a string it returns is why the
+ * condition can NEVER hold now, and the wait fails with it at once (with `diag`) instead of running
+ * out its time. It only ever fails the wait: a `stop` that throws or returns nothing changes nothing.
+ */
+async function waitFor(fn, { timeoutMs = 20_000, intervalMs = 60, what = 'condition', diag = null, stop = null } = {}) {
   const until = Date.now() + timeoutMs;
+  // `diag`: an async dump appended to the failure (e.g. () => rig.diagnose(agentId)).
+  const dump = async () => { if (!diag) return ''; try { return `\n${await diag()}`; } catch (e) { return `\n(diagnostics failed: ${e})`; } };
   let last;
   while (Date.now() < until) {
     try { last = await fn(); } catch (e) { last = e; }
     if (last && !(last instanceof Error)) return last;
+    if (stop) {
+      let why = null;
+      try { why = await stop(); } catch { why = null; }
+      if (typeof why === 'string' && why) throw new Error(`${why} (stopped waiting for ${what})${await dump()}`);
+    }
     await sleep(intervalMs);
   }
-  // `diag`: an async dump appended to the failure (e.g. () => rig.diagnose(agentId)).
-  let extra = '';
-  if (diag) { try { extra = `\n${await diag()}`; } catch (e) { extra = `\n(diagnostics failed: ${e})`; } }
+  const extra = await dump();
   throw new Error(`timed out after ${timeoutMs} ms waiting for ${what}${last instanceof Error ? ` (last error: ${last.message})` : ''}${extra}`);
 }
 
 const markersIn = (text) => [...String(text ?? '').matchAll(/\[hive-mail:([^\]]+)\]/g)].map((m) => m[1]);
 const REDELIVERED = '(re-delivered: this may already have been handled';
 
-module.exports = { startRig, waitFor, sleep, markersIn, REDELIVERED, scrubbedEnv, Rig, pidAlive, killTree };
+module.exports = { eventLogReport, startRig, waitFor, sleep, markersIn, REDELIVERED, scrubbedEnv, Rig, pidAlive, killTree };

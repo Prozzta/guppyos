@@ -101,16 +101,25 @@ K.nextAhead = async (M = HJ) => {
   assert.deepEqual(waiters(x), ['creed', 'andy'], 'THE NAMED AGENT GOES TO THE HEAD WHEN IT ASKS');
   x.l.callDone('jim', 'j1');
   assert.deepEqual(reservedFor(x), ['creed'], 'THE AUTO-RELEASE HONOURS heavy next');
-  // Named while the slot is free (nothing to wait for): it simply takes the slot, and the name goes.
+  // Named while the slot is free: since 1.1.108 (FLOOR-INBOX-HOLD-DELAYS-BENCH-GO) it is reserved for it
+  // at once and the name is spent (heavy-slot-named-handoff-108 pins that); it takes the slot.
   const y = rig(M, { isGod: (a) => a === 'god' });
-  await y.l.lease('god', { op: 'next', to: 'creed' });
-  assert.equal((await y.status('god')).next, 'creed');
+  assert.deepEqual(await y.l.lease('god', { op: 'next', to: 'creed' }), { state: 'next', to: 'creed', queued: false, reserved: true });
+  assert.deepEqual(reservedFor(y), ['creed']);
   assert.equal(y.l.acquire('creed', H, 'bash cut.sh', 'c1', false).allow, true);
-  assert.equal((await y.status('god')).next, null, 'THE NAME IS FORGOTTEN ONCE IT HOLDS');
   y.l.callDone('creed', 'c1');
   assert.equal(y.l.acquire('andy', H, 'npm test', 'a1', false).allow, true);
   assert.equal(y.l.acquire('creed', H, 'npm test', 'c2', false).allow, false);
   assert.deepEqual(waiters(y), ['creed'], 'and creed waits in queue order afterwards');
+  // A name that stands (two slots and a shared build runs, so the whole machine is not free to reserve)
+  // goes once its agent holds a slot.
+  const BUILD = { heavy: true, kind: 'build' };
+  const z = rig(M, { isGod: (a) => a === 'god', limit: () => 2 });
+  z.l.acquire('jim', BUILD, 'npm run build', 'j1', false);
+  await z.l.lease('god', { op: 'next', to: 'creed' });
+  assert.equal((await z.status('god')).next, 'creed');
+  assert.equal(z.l.acquire('creed', BUILD, 'npm run build', 'c1', false).allow, true);
+  assert.equal((await z.status('god')).next, null, 'THE NAME IS FORGOTTEN ONCE IT HOLDS');
 };
 test('(a) an agent not queued yet goes to the head when it next asks; the name goes once it holds', () => K.nextAhead());
 
@@ -332,13 +341,135 @@ K.wordsAgree = async (M = HJ) => {
 };
 test('(c) the deny text, the notices and heavy status say the same thing', () => K.wordsAgree());
 
+// ── (d) HEAVY-RESERVATION-BIND-108: a reservation binds ──────────────────────────────────────
+
+const INSTALL = { heavy: true, kind: 'install' };
+const BUILD = { heavy: true, kind: 'build' };
+
+K.reservationBinds = async (M = HJ) => {
+  // Live, 2026-11-17: Andy was denied at PreToolUse and also had a test process waiting. The slot
+  // freed, he was told HEAVY SLOT FREE, and 4 ms later his own waiting process took the slot and
+  // spent the reservation; when that process ended the slot passed to the next agent.
+  const x = rig(M);
+  x.l.acquire('h', H, 'npm test', 'h1', false);
+  assert.equal(x.l.acquire('andy', H, 'npm test', 'a1', false).allow, false);
+  assert.equal(x.l.acquire('andy', H, 'node --test (pid 7)', 'lease:7:1', false).allow, false);
+  assert.equal(x.l.acquire('uhera', INSTALL, 'npm ci', 'u1', false).allow, false);
+  x.l.callDone('h', 'h1');
+  assert.deepEqual(reservedFor(x), ['andy']);
+  assert.equal(x.l.acquire('andy', H, 'node --test (pid 7)', 'lease:7:1', false).allow, true, 'its waiting test process runs');
+  assert.deepEqual(reservedFor(x), ['andy'], "THE OWNER'S OWN TEST PROCESS DOES NOT SPEND A RESERVATION IT WAS TOLD OF");
+  assert.equal(x.l.acquire('andy', H, 'node --test (pid 8)', 'lease:8:1', false).allow, true, 'a second test process of the owner joins');
+  assert.deepEqual(reservedFor(x), ['andy'], 'A SECOND TEST PROCESS OF THE OWNER DOES NOT SPEND IT EITHER');
+  x.l.callDone('andy', 'lease:8:1');
+  x.l.callDone('andy', 'lease:7:1');
+  assert.deepEqual(reservedFor(x), ['andy'], 'THE RESERVATION OUTLIVES THAT PROCESS');
+  assert.equal(x.l.acquire('uhera', INSTALL, 'npm ci', 'u2', false).allow, false, "A RESERVATION BINDS ANOTHER AGENT'S INSTALL");
+  assert.equal(x.l.acquire('dwight', H, 'npm test', 'd1', false).allow, false, "A RESERVATION BINDS ANOTHER AGENT'S SUITE");
+  assert.deepEqual(x.l.snapshot().map((s) => s.agentId), [], 'nobody took the slot');
+  assert.equal(x.l.acquire('andy', H, 'npm test', 'a2', false).allow, true, 'THE OWNER TAKES ITS RESERVED SLOT');
+  assert.deepEqual(reservedFor(x), [], "the owner's call spends the reservation");
+  assert.deepEqual(waiters(x), ['uhera', 'dwight']);
+
+  // The owner's call arriving while its test process still holds spends it too.
+  const y = rig(M);
+  y.l.acquire('h', H, 'npm test', 'h1', false);
+  y.l.acquire('andy', H, 'npm test', 'a1', false);
+  y.l.acquire('andy', H, 'node --test (pid 7)', 'lease:7:1', false);
+  y.l.callDone('h', 'h1');
+  y.l.acquire('andy', H, 'node --test (pid 7)', 'lease:7:1', false);
+  assert.equal(y.l.acquire('andy', H, 'npm test', 'a2', false).allow, true);
+  assert.deepEqual(reservedFor(y), [], "THE OWNER'S CALL SPENDS THE RESERVATION WHILE ITS PROCESS HOLDS");
+
+  // A reservation nobody was told of (the owner waits only as a test process) is spent by that process.
+  const z = rig(M);
+  z.l.acquire('h', H, 'npm test', 'h1', false);
+  z.l.acquire('p', H, 'node --test (pid 5)', 'lease:5:1', false);
+  z.l.callDone('h', 'h1');
+  assert.deepEqual(reservedFor(z), ['p']);
+  assert.equal(z.l.acquire('p', H, 'node --test (pid 5)', 'lease:5:1', false).allow, true);
+  assert.deepEqual(reservedFor(z), [], 'A LEASE-ONLY RESERVATION IS SPENT BY ITS PROCESS');
+};
+test('(d) a reservation the owner was told of survives its own waiting test process and binds another agent\'s install and suite', () => K.reservationBinds());
+
+K.reservedOnce = async (M = HJ) => {
+  // Two slots. The owner holds through its test process and keeps its reservation: one slot, not two.
+  const x = rig(M, { limit: () => 2 });
+  x.l.acquire('h1', BUILD, 'npm run build', 'c1', false);
+  x.l.acquire('h2', BUILD, 'npm run build', 'c2', false);
+  assert.equal(x.l.acquire('andy', BUILD, 'npm run build', 'a1', false).allow, false);
+  assert.equal(x.l.acquire('andy', BUILD, 'node build.cjs (pid 7)', 'lease:7:1', false).allow, false);
+  x.l.callDone('h1', 'c1');
+  assert.deepEqual(reservedFor(x), ['andy']);
+  assert.equal(x.l.acquire('andy', BUILD, 'node build.cjs (pid 7)', 'lease:7:1', false).allow, true);
+  assert.deepEqual(reservedFor(x), ['andy']);
+  assert.equal(x.l.acquire('c', BUILD, 'npm run build', 'c3', false).allow, false, 'both slots are taken (h2 and the owner)');
+  x.l.callDone('h2', 'c2');
+  assert.equal(x.l.acquire('c', BUILD, 'npm run build', 'c4', false).allow, true, 'A HOLDER THAT KEEPS ITS RESERVATION TAKES ONE SLOT, NOT TWO');
+};
+test('(d) a holder that keeps its reservation counts as one slot', () => K.reservedOnce());
+
+K.reservedLapseHeld = async (M = HJ) => {
+  // Jim's SHOULD on 5d3d59bb: the kept reservation lapses while the owner's test process still holds.
+  // The owner has the slot, so it is not queued again and not told "requeued".
+  const x = rig(M);
+  x.l.acquire('h', H, 'npm test', 'h1', false);
+  assert.equal(x.l.acquire('andy', H, 'npm test', 'a1', false).allow, false);
+  assert.equal(x.l.acquire('andy', H, 'node --test (pid 7)', 'lease:7:1', false).allow, false);
+  assert.equal(x.l.acquire('uhera', H, 'npm test', 'u1', false).allow, false);
+  x.l.callDone('h', 'h1');
+  assert.equal(x.l.acquire('andy', H, 'node --test (pid 7)', 'lease:7:1', false).allow, true);
+  assert.deepEqual([reservedFor(x), waiters(x)], [['andy'], ['uhera']], 'the test process holds; the reservation is kept');
+  x.tick(M.HEAVY_RESERVE_MS);
+  assert.deepEqual([reservedFor(x), waiters(x)], [[], ['uhera']], 'A RESERVATION THAT LAPSES UNDER ITS OWNER\'S OWN HOLD DOES NOT QUEUE THE OWNER AGAIN');
+  assert.deepEqual(x.lapses, [], 'A HOLDER IS NOT TOLD ITS RESERVATION LAPSED');
+  assert.equal(x.l.acquire('andy', H, 'npm test', 'a2', false).allow, true, 'its call joins its own slot');
+  x.l.callDone('andy', 'lease:7:1');
+  x.l.callDone('andy', 'a2');
+  assert.deepEqual([x.l.snapshot().map((s) => s.agentId), reservedFor(x), waiters(x)], [[], ['uhera'], []], 'THE SLOT PASSES ON AND THE OWNER IS NOT LEFT IN THE QUEUE');
+  assert.deepEqual(x.notes.map((n) => n.a), ['andy', 'uhera'], 'the owner is told HEAVY SLOT FREE once, never again for a call it already ran');
+};
+test('(d) a kept reservation that lapses while its owner holds does not queue the owner again', () => K.reservedLapseHeld());
+
+const BENCH = { heavy: true, kind: 'bench' };
+K.reservationBindsLive108 = async (M = HJ) => {
+  // HEAVY-RESERVATION-STOLEN-108 (live on 1.1.107, 2026-11-18 18:43:20Z and 19:18:13Z, heavyJobsAtOnce=2):
+  // Creed was denied a suite at the hook and also had a bench test process waiting. Dwight's job
+  // exited; the slot was reserved for Creed's suite; 2 ms later Creed's OWN bench lease took it
+  // ("reserved:true", not kept), ran 3 s, and its posttool release reserved the slot for UHera (Jim
+  // the second time). Creed's suite call 10 s later was denied.
+  const x = rig(M, { limit: () => 2 });
+  assert.equal(x.l.acquire('dwight', BENCH, 'node bench.cjs', 'd1', false).allow, true);
+  assert.equal(x.l.acquire('creed', H, 'node --test test/', 'c1', false).allow, false, 'the suite is denied at the hook');
+  assert.equal(x.l.acquire('creed', BENCH, 'node --test (pid 141476)', 'lease:141476:1', false).allow, false, 'its test process waits');
+  assert.equal(x.l.acquire('uhera', BENCH, 'sh bench.sh', 'u1', false).allow, false);
+  x.l.callDone('dwight', 'd1');
+  assert.deepEqual([reservedFor(x), waiters(x), x.notes.map((n) => [n.a, n.k])], [['creed'], ['uhera'], [['creed', 'suite']]], "the slot is reserved for Creed's suite");
+  assert.equal(x.l.acquire('creed', BENCH, 'node --test (pid 141476)', 'lease:141476:1', false).allow, true, 'its waiting bench process runs');
+  assert.deepEqual(reservedFor(x), ['creed'], "CREED'S OWN BENCH LEASE DOES NOT SPEND ITS SUITE RESERVATION");
+  assert.equal(x.rows('acquire').at(-1).reservedKept, true, 'the acquire row says the reservation was kept');
+  x.tick(3_000);
+  x.l.callDone('creed', 'lease:141476:1');
+  assert.deepEqual(x.l.snapshot().map((s) => s.agentId), [], 'the bench process ended and freed its hold');
+  assert.deepEqual([reservedFor(x), waiters(x)], [['creed'], ['uhera']], 'THE RELEASE AFTER THE LEASE DOES NOT PASS A RESERVED SLOT ON');
+  assert.deepEqual(x.notes.map((n) => n.a), ['creed'], 'UHera is not told HEAVY SLOT FREE');
+  assert.equal(x.l.acquire('uhera', BENCH, 'sh bench.sh', 'u2', false).allow, false, "A RESERVED SLOT IS NOT GRANTED TO ANOTHER AGENT'S BENCH");
+  assert.equal(x.l.acquire('jim', INSTALL, 'npm ci', 'j1', false).allow, false, 'nor beside it, in the second slot');
+  x.tick(10_000);
+  assert.equal(x.l.acquire('creed', H, 'node --test test/', 'c2', false).allow, true, "CREED'S SUITE TAKES ITS RESERVED SLOT");
+  assert.deepEqual([x.l.snapshot().map((s) => s.agentId), reservedFor(x), waiters(x)], [['creed'], [], ['uhera', 'jim']]);
+  x.l.callDone('creed', 'c2');
+  assert.deepEqual(reservedFor(x), ['uhera'], 'then the slot passes on, in order');
+};
+test('(d) HEAVY-RESERVATION-STOLEN-108: two slots, a suite reservation survives the owner\'s own bench lease and its release', () => K.reservationBindsLive108());
+
 // ── the CLI ─────────────────────────────────────────────────────────────────────────────────
 
 test('the heavy CLI: `heavy next <agent>`, and the `you:` line of `heavy status`', () => {
   assert.deepEqual(CLI.parseArgs(['next', 'creed-mukyiphw']), { op: 'next', to: 'creed-mukyiphw' });
   for (const bad of [['next'], ['next', 'a b'], ['next', '$(x)'], ['next', 'a', 'b'], ['next', '--to', 'a']]) assert.throws(() => CLI.parseArgs(bad), undefined, JSON.stringify(bad));
   assert.equal(CLI.describe({ state: 'next', to: 'creed', queued: true }), 'heavy: the next freed slot goes to creed (queued: now at the head of the queue)\n');
-  assert.equal(CLI.describe({ state: 'next', to: 'creed', queued: false }), 'heavy: the next freed slot goes to creed (not queued yet: it goes to the head when it next asks)\n');
+  assert.equal(CLI.describe({ state: 'next', to: 'creed', queued: false }), 'heavy: the next freed slot goes to creed (not queued: when the slot frees it is reserved for it and it is told)\n');
   assert.equal(CLI.describe({ state: 'next', to: 'creed', queued: false, refused: 'not-a-holder' }), 'heavy: refused: only a holder, an agent with a slot reserved, or god may name the next holder\n');
   assert.equal(CLI.describe({ state: 'next', to: 'jim', queued: false, refused: 'self' }), 'heavy: name another agent, not yourself\n');
   const st = (you, next = null) => CLI.describe({ state: 'status', holders: ['jim'], reserved: [], waiters: ['creed'], next, you });
@@ -407,8 +538,21 @@ function mutateText(rel, edits, tag) {
 }
 
 const MUTANTS = [
+  // (d)
+  { name: "the owner's test process spends the reservation (before HEAVY-RESERVATION-BIND-108)", edits: [['    const keep = lease && !!this.reservations.get(agentId)?.hooked;', '    const keep = false;']],
+    killer: 'reservationBinds', dies: /THE OWNER'S OWN TEST PROCESS DOES NOT SPEND A RESERVATION IT WAS TOLD OF/ },
+  { name: 'the 1.1.107 acquire: a bench lease spends a suite reservation on two slots (HEAVY-RESERVATION-STOLEN-108)', edits: [['    const keep = lease && !!this.reservations.get(agentId)?.hooked;', '    const keep = false;']],
+    killer: 'reservationBindsLive108', dies: /CREED'S OWN BENCH LEASE DOES NOT SPEND ITS SUITE RESERVATION/ },
+  { name: 'a second test process of the owner spends it', edits: [['      if (reserved && !keep && (excl || !lease)) {', '      if (reserved && (excl || !lease)) {']],
+    killer: 'reservationBinds', dies: /A SECOND TEST PROCESS OF THE OWNER DOES NOT SPEND IT EITHER/ },
+  { name: 'a lease-only reservation is kept too', edits: [['    const keep = lease && !!this.reservations.get(agentId)?.hooked;', '    const keep = lease;']],
+    killer: 'reservationBinds', dies: /A LEASE-ONLY RESERVATION IS SPENT BY ITS PROCESS/ },
+  { name: 'a holder with a reservation counts twice', edits: [['      if (!this.holders.has(a)) taken++;', '      taken++;']],
+    killer: 'reservedOnce', dies: /A HOLDER THAT KEEPS ITS RESERVATION TAKES ONE SLOT, NOT TWO/ },
+  { name: 'a reservation lapsing under its owner\'s hold queues the owner again', edits: [['      if (this.holders.has(agentId)) { passed = true; continue; }', '']],
+    killer: 'reservedLapseHeld', dies: /A RESERVATION THAT LAPSES UNDER ITS OWNER'S OWN HOLD DOES NOT QUEUE THE OWNER AGAIN/ },
   // (a)
-  { name: 'the grant ignores the name (required: it is re-read at every grant)', edits: [['    const ni = this.nextUp ? this.waiters.findIndex((w) => w.agentId === this.nextUp) : -1;', '    const ni = -1;']],
+  { name: 'the grant ignores the name (required: it is re-read at every grant)', edits: [['    if (ni > 0) this.waiters.unshift(...this.waiters.splice(ni, 1));\n', '']],
     killer: 'nextHonoured', dies: /THE AUTO-RELEASE HONOURS heavy next over release --to/ },
   { name: 'a named agent not queued yet joins at the back', edits: [['    if (agentId === this.nextUp) { this.waiters.unshift(this.waiters.pop()!); return 1; }\n', '']],
     killer: 'nextAhead', dies: /THE NAMED AGENT GOES TO THE HEAD WHEN IT ASKS/ },

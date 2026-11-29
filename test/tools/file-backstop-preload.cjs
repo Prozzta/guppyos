@@ -26,7 +26,7 @@ if (out && opt && String(process.env.NODE_TEST_CONTEXT || '').startsWith('child'
   const bornMs = Math.round(Date.now() - process.uptime() * 1000);
   const name = require('path').basename(process.execPath);
   try { fs.appendFileSync(out, `${JSON.stringify({ pid, bornMs, file: process.argv[1] || '', name })}\n`); } catch { /* the watchdog still covers it */ }
-  process.on('exit', () => { try { fs.appendFileSync(out, `${JSON.stringify({ pid, exited: true })}\n`); } catch { /* noop */ } });
+  process.on('exit', () => { try { fs.appendFileSync(out, `${JSON.stringify({ pid, exited: true, endMs: Date.now() })}\n`); } catch { /* noop */ } });
 
   // CLAIMS-LEDGER-W6-SILENT-EXIT: a kill by pid NUMBER can end a stranger that got the number after
   // its owner died; the stranger (another test file) then ends with exit code 1 and not one line of
@@ -37,6 +37,10 @@ if (out && opt && String(process.env.NODE_TEST_CONTEXT || '').startsWith('child'
   // by a process the file starts (this preload is not in it), and a kill by handle (no number).
   const killsOut = `${out}.kills`;
   const file = process.argv[1] || '';
+  // FLAKE-OWN-PROCS-POWERSHELL-EXIT-NEG1-EMPTY-108: own-procs' stop script (Stop-Process) is a kill neither wrapper
+  // below sees. own-procs journals it to <out>.stops itself; the path stays on this process only (not in the env,
+  // which is cleared above so nothing the file starts is taken for a file of the run).
+  process[Symbol.for('guppy.file-backstop')] = { stops: `${out}.stops`, file };
   const note = (via, targets) => {
     const t = targets.map(Number).filter((n) => Number.isInteger(n) && n !== 0).map(Math.abs);
     if (!t.length) return;

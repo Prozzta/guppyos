@@ -32,12 +32,12 @@ async function floor(t, Manager = HiveManager) {
   process.env.USERPROFILE = home;
   assert.equal(process.env.HOME, home, 'HOME must be jailed before HiveManager construction');
   assert.equal(process.env.USERPROFILE, home, 'USERPROFILE must be jailed before HiveManager construction');
-  t.after(() => {
+  t.after(async () => {
     if (priorHome === undefined) delete process.env.HOME;
     else process.env.HOME = priorHome;
     if (priorUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = priorUserProfile;
-    hive.dispose();
+    hive.dispose(); await hive.drainReads();
     fs.rmSync(home, { recursive: true, force: true });
   });
   const events = [];
@@ -52,15 +52,15 @@ test('a partial outbox write remains pending and routes after the writer finishe
   const file = path.join(outbox, 'partial.json');
   fs.writeFileSync(file, '{"to":"god-1","act":"inform"');
 
-  assert.equal(hive.routeOnce(), 0);
+  assert.equal(await hive.routeOnce(), 0);
   assert.equal(fs.existsSync(file), true, 'a first partial read must not be quarantined');
   assert.equal(fs.existsSync(path.join(outbox, '.sent', 'bad-partial.json')), false);
   assert.equal(hive.inbox('god-1').length, 0);
-  assert.equal(hive.routeOnce(), 0, 'rapid watcher hints must not consume another retry');
+  assert.equal(await hive.routeOnce(), 0, 'rapid watcher hints must not consume another retry');
   assert.equal(fs.existsSync(file), true);
 
   fs.writeFileSync(file, JSON.stringify({ to: 'god-1', act: 'inform', subject: 'writer finished', body: 'delivered' }));
-  assert.equal(hive.routeOnce(), 1);
+  assert.equal(await hive.routeOnce(), 1);
   assert.equal(fs.existsSync(path.join(outbox, '.sent', 'partial.json')), true);
   assert.equal(hive.inbox('god-1').length, 1);
   assert.equal(hive.inbox('god-1')[0].subject, 'writer finished');
@@ -71,13 +71,13 @@ test('a writer that remains partial for more than one second is still delivered 
   const file = path.join(outbox, 'slow.json');
   fs.writeFileSync(file, '{"to":"god-1"');
 
-  assert.equal(hive.routeOnce(), 0, 'a fresh file spends no parse retry budget');
+  assert.equal(await hive.routeOnce(), 0, 'a fresh file spends no parse retry budget');
   await new Promise((resolve) => setTimeout(resolve, 1_100));
-  assert.equal(hive.routeOnce(), 0, 'the first eligible parse is still only one retry');
+  assert.equal(await hive.routeOnce(), 0, 'the first eligible parse is still only one retry');
   assert.equal(fs.existsSync(file), true);
   fs.writeFileSync(file, JSON.stringify({ to: 'god-1', act: 'inform', subject: 'slow writer finished' }));
 
-  assert.equal(hive.routeOnce(), 1);
+  assert.equal(await hive.routeOnce(), 1);
   assert.equal(fs.existsSync(path.join(outbox, '.sent', 'slow.json')), true);
   assert.equal(fs.existsSync(path.join(outbox, '.sent', 'bad-slow.json')), false);
   assert.equal(hive.inbox('god-1')[0].subject, 'slow writer finished');
@@ -89,14 +89,14 @@ test('a final malformed outbox rejection is logged, surfaced, and notices the se
   fs.writeFileSync(file, '{ definitely not JSON');
   olderThanFreshWriteGrace(file);
 
-  assert.equal(hive.routeOnce(), 0);
+  assert.equal(await hive.routeOnce(), 0);
   await afterDebounce();
-  assert.equal(hive.routeOnce(), 0);
+  assert.equal(await hive.routeOnce(), 0);
   assert.equal(fs.existsSync(file), true, 'the bounded retry still leaves the writer time to finish');
   assert.equal(hive.inbox('jim-1').length, 0);
 
   await afterDebounce();
-  assert.equal(hive.routeOnce(), 0);
+  assert.equal(await hive.routeOnce(), 0);
   assert.equal(fs.existsSync(path.join(outbox, '.sent', 'bad-broken.json')), true);
   const [notice] = hive.inbox('jim-1');
   assert.match(notice.subject, /^\[outbox rejected — malformed JSON after 3 attempts\] broken\.json$/);
@@ -122,7 +122,7 @@ test('parseable but unroutable files are rejected once with a sender notice', as
 
   for (const [name, content, reason] of cases) {
     fs.writeFileSync(path.join(outbox, name), content);
-    assert.equal(hive.routeOnce(), 0);
+    assert.equal(await hive.routeOnce(), 0);
     assert.equal(fs.existsSync(path.join(outbox, '.sent', `bad-${name}`)), true, name);
     const matching = hive.inbox('jim-1').filter((message) => message.subject.endsWith(name));
     assert.equal(matching.length, 1, `${name} must notify exactly once`);
@@ -133,7 +133,7 @@ test('parseable but unroutable files are rejected once with a sender notice', as
     assert.match(rows[0].detail, reason);
   }
 
-  assert.equal(hive.routeOnce(), 0, 'archived files cannot repeatedly reject');
+  assert.equal(await hive.routeOnce(), 0, 'archived files cannot repeatedly reject');
   assert.equal(hive.inbox('jim-1').length, cases.length);
   assert.equal(events.filter(({ channel, payload }) => channel === 'hive:message' && payload.to === 'jim-1').length, cases.length);
 });
@@ -154,7 +154,7 @@ async function replyLinkGapKiller(t, Manager) {
     fs.writeFileSync(outboxFile, JSON.stringify(payload));
     olderThanFreshWriteGrace(outboxFile);
   }
-  assert.equal(hive.routeOnce(), 4, 'REPLY-LINK GAP: known synonyms normalise and route; only the truly unknown act rejects');
+  assert.equal(await hive.routeOnce(), 4, 'REPLY-LINK GAP: known synonyms normalise and route; only the truly unknown act rejects');
   const delivered = hive.inbox('god-1');
   assert.equal(delivered.find((m) => m.subject === 'built').act, 'done', 'REPLY-LINK GAP: reply with camelCase link becomes done');
   assert.equal(delivered.find((m) => m.subject === 'built').in_reply_to, replyRequest.id, 'REPLY-LINK GAP: camelCase link is canonicalised');
@@ -236,7 +236,7 @@ async function emptyMailKiller(t, Manager, L) {
     fs.writeFileSync(f, JSON.stringify(payload));
     olderThanFreshWriteGrace(f);
   }
-  assert.equal(hive.routeOnce(), routed.length, 'EMPTY MAIL: only the messages that say something route');
+  assert.equal(await hive.routeOnce(), routed.length, 'EMPTY MAIL: only the messages that say something route');
   for (const [file, , reason] of refused) {
     assert.equal(fs.existsSync(path.join(outbox, '.sent', `bad-${file}`)), true, `EMPTY MAIL: ${file} goes to the failed state`);
     const notice = hive.inbox('jim-1').find((m) => m.subject.endsWith(file));
@@ -303,22 +303,22 @@ async function archiveFailureLogKiller(t, Manager = HiveManager) {
   const file = path.join(outbox, 'delivered-before-archive.json');
   fs.writeFileSync(file, JSON.stringify({ to: 'god-1', act: 'inform', subject: 'delivered before archive' }));
 
-  assert.equal(hive.routeOnce(), 1, 'the message must be delivered before archive retry state is recorded');
+  assert.equal(await hive.routeOnce(), 1, 'the message must be delivered before archive retry state is recorded');
   assert.equal(hive.inbox('god-1').length, 1);
   assert.equal(hive.inbox('jim-1').length, 0);
   assert.equal(fs.existsSync(file), true, 'a failed archive leaves the delivered source file in place');
   assert.equal(hive.logTail(100).filter((entry) => entry.kind === 'outbox-archive-failed').length, 1);
 
-  assert.equal(hive.routeOnce(), 0, 'an unchanged delivered file must only retry archival');
-  assert.equal(hive.routeOnce(), 0, 'a third scan must still only retry archival');
-  assert.equal(hive.routeOnce(), 0, 'a fourth scan must still only retry archival');
+  assert.equal(await hive.routeOnce(), 0, 'an unchanged delivered file must only retry archival');
+  assert.equal(await hive.routeOnce(), 0, 'a third scan must still only retry archival');
+  assert.equal(await hive.routeOnce(), 0, 'a fourth scan must still only retry archival');
   assert.equal(hive.logTail(100).filter((entry) => entry.kind === 'outbox-archive-failed').length, 1,
     'ARCHIVE LOG NOISE: a held archive is reported once across repeated scans');
   assert.equal(hive.inbox('god-1').length, 1, 'archive retry must never redeliver');
   assert.equal(hive.inbox('jim-1').length, 0, 'archive failure must not reject the sender');
 
   fs.renameSync(heldSent, sent);
-  assert.equal(hive.routeOnce(), 0, 'successful archive retry is not a new route');
+  assert.equal(await hive.routeOnce(), 0, 'successful archive retry is not a new route');
   assert.equal(fs.existsSync(path.join(sent, 'delivered-before-archive.json')), true);
   assert.equal(hive.inbox('god-1').length, 1, 'successful archive retry still must not redeliver');
   assert.equal(hive.inbox('jim-1').length, 0);
@@ -333,6 +333,176 @@ async function archiveFailureLogKiller(t, Manager = HiveManager) {
 
 test('a delivered message retries only its archive when .sent is temporarily unavailable', async (t) => {
   await archiveFailureLogKiller(t);
+});
+
+/**
+ * LAG-SYNC-FS-TAIL-108: the archive rename runs off the main thread and the pass waits for it.
+ * The rename is made slow (fault injection, not a wait for a result): a pass that did not await it
+ * would settle with the file still in the outbox. `held` runs at the end of the hold, just before the
+ * real rename: what it returns (seen.held) is the state while the file had not moved yet.
+ */
+async function slowArchive(outbox, name, fn, archivedAs = (base) => base === name, held = null) {
+  const fsp = require('node:fs/promises');
+  const realRename = fsp.rename;
+  const realSync = fs.renameSync;
+  const seen = { sync: [], async: 0, turnsDuring: 0, held: [] };
+  let counting = false;
+  let spin = true;
+  const tick = () => { if (counting) seen.turnsDuring++; if (spin) setImmediate(tick); };
+  setImmediate(tick);
+  const mine = (from, to) => path.resolve(String(from)) === path.join(outbox, name) && path.dirname(path.resolve(String(to))) === path.join(outbox, '.sent') && archivedAs(path.basename(String(to)));
+  fs.renameSync = function (from, to) { if (mine(from, to)) seen.sync.push(name); return realSync.call(this, from, to); };
+  fsp.rename = async (from, to) => {
+    if (!mine(from, to)) return realRename(from, to);
+    seen.async++;
+    counting = true;
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      if (held) seen.held.push(held());
+      return await realRename(from, to);
+    }
+    finally { counting = false; }
+  };
+  try { await fn(seen); } finally { spin = false; fs.renameSync = realSync; fsp.rename = realRename; }
+  return seen;
+}
+
+test('LAG-SYNC-FS-TAIL-108: a delivered outbox file is archived off the main thread, and the pass ends only once it is in .sent', async (t) => {
+  const { hive, outbox } = await floor(t);
+  const name = 'archived-async.json';
+  const file = path.join(outbox, name);
+  fs.writeFileSync(file, JSON.stringify({ to: 'god-1', act: 'inform', subject: 'archived off main' }));
+  const seen = await slowArchive(outbox, name, async () => {
+    assert.equal(await hive.routeOnce(), 1);
+    assert.equal(fs.existsSync(file), false, 'ARCHIVE AWAIT: the pass settled with the delivered file still in the outbox');
+    assert.equal(fs.existsSync(path.join(outbox, '.sent', name)), true, 'ARCHIVE AWAIT: the file is in .sent when the pass settles');
+  });
+  assert.deepEqual(seen.sync, [], 'ARCHIVE SYNC: no renameSync on the main thread for the archive');
+  assert.equal(seen.async, 1, 'ARCHIVE SYNC: one fs.promises.rename');
+  assert.ok(seen.turnsDuring > 0, 'ARCHIVE SYNC: main ran while the rename was held');
+  assert.equal(hive.inbox('god-1').length, 1);
+  assert.equal(await hive.routeOnce(), 0, 'nothing left to route');
+  assert.equal(hive.inbox('god-1').length, 1, 'never delivered twice');
+});
+
+test('LAG-SYNC-FS-TAIL-108: the retry of a held archive is off the main thread and awaited too, and never redelivers', async (t) => {
+  const { hive, outbox } = await floor(t);
+  const sent = path.join(outbox, '.sent');
+  const heldSent = path.join(outbox, '.sent-held');
+  fs.renameSync(sent, heldSent);
+  t.after(() => { if (fs.existsSync(heldSent) && !fs.existsSync(sent)) fs.renameSync(heldSent, sent); });
+  const name = 'archive-retried-async.json';
+  const file = path.join(outbox, name);
+  fs.writeFileSync(file, JSON.stringify({ to: 'god-1', act: 'inform', subject: 'archive retried off main' }));
+  const seen = await slowArchive(outbox, name, async () => {
+    assert.equal(await hive.routeOnce(), 1, 'delivered; the archive fails (no .sent)');
+    assert.equal(fs.existsSync(file), true, 'held: the delivered file stays in the outbox');
+    assert.equal(hive.logTail(100).filter((entry) => entry.kind === 'outbox-archive-failed').length, 1, 'the failed archive is reported when the pass settles');
+    fs.renameSync(heldSent, sent);
+    assert.equal(await hive.routeOnce(), 0, 'the retry is not a new route');
+    assert.equal(fs.existsSync(file), false, 'ARCHIVE AWAIT: the retry pass settled with the file still in the outbox');
+    assert.equal(fs.existsSync(path.join(sent, name)), true, 'ARCHIVE AWAIT: the file is in .sent when the retry pass settles');
+    assert.equal(hive.logTail(100).filter((entry) => entry.kind === 'outbox-archive-cleared').length, 1, 'the clear is reported when the retry pass settles');
+  });
+  assert.deepEqual(seen.sync, [], 'ARCHIVE SYNC: no renameSync on the main thread for the archive or its retry');
+  assert.equal(seen.async, 2, 'ARCHIVE SYNC: the archive and its retry are both fs.promises.rename');
+  assert.equal(hive.inbox('god-1').length, 1, 'never delivered twice');
+});
+
+test('LAG-SYNC-FS-TAIL-108: a rejected outbox file is moved to bad- off the main thread, before its notice, and the pass ends only once it is there', async (t) => {
+  const { hive, outbox } = await floor(t);
+  const name = 'rejected-async.json';
+  const file = path.join(outbox, name);
+  fs.writeFileSync(file, JSON.stringify({ to: ['god-1'] }));
+  const seen = await slowArchive(outbox, name, async () => {
+    assert.equal(await hive.routeOnce(), 0);
+    assert.equal(fs.existsSync(file), false, 'ARCHIVE AWAIT: the pass settled with the rejected file still in the outbox');
+    assert.equal(fs.existsSync(path.join(outbox, '.sent', `bad-${name}`)), true, 'ARCHIVE AWAIT: the file is bad- in .sent when the pass settles');
+  }, (base) => base === `bad-${name}`, () => ({
+    notices: hive.inbox('jim-1').filter((message) => message.subject.endsWith(name)).length,
+    rows: hive.logTail(100).filter((entry) => entry.kind === 'outbox-rejected' && entry.file === name).length,
+    inOutbox: fs.existsSync(file)
+  }));
+  assert.deepEqual(seen.held, [{ notices: 0, rows: 0, inOutbox: true }], 'NOTICE ORDER: while the bad- rename was held the sender had no notice and no rejection row (Jim S1, MUTANT noticeFirst)');
+  assert.deepEqual(seen.sync, [], 'ARCHIVE SYNC: no renameSync on the main thread for the rejection');
+  assert.equal(seen.async, 1, 'ARCHIVE SYNC: one fs.promises.rename');
+  assert.ok(seen.turnsDuring > 0, 'ARCHIVE SYNC: main ran while the rename was held');
+  const notices = hive.inbox('jim-1').filter((message) => message.subject.endsWith(name));
+  assert.equal(notices.length, 1, 'one notice to the sender');
+  assert.match(notices[0].body, /It was archived as bad-rejected-async\.json/, 'ARCHIVE AWAIT: the notice is written after the move, and says it was archived');
+  const rows = hive.logTail(100).filter((entry) => entry.kind === 'outbox-rejected' && entry.file === name);
+  assert.deepEqual(rows.map((row) => row.archived), [true], 'one rejection row, archived');
+  assert.equal(hive.logTail(100).filter((entry) => entry.kind === 'outbox-reject-archive-failed').length, 0);
+  assert.equal(await hive.routeOnce(), 0);
+  assert.equal(hive.inbox('jim-1').filter((message) => message.subject.endsWith(name)).length, 1, 'never rejected twice');
+});
+
+test('LAG-SYNC-FS-TAIL-108: an exact repeat is kept aside off the main thread, before its notice, and the pass ends only once it is in .sent', async (t) => {
+  const { hive, outbox } = await floor(t);
+  const message = { to: 'god-1', act: 'inform', subject: 'said once', body: 'the same text' };
+  fs.writeFileSync(path.join(outbox, 'first.json'), JSON.stringify(message));
+  assert.equal(await hive.routeOnce(), 1);
+  const name = 'repeat-async.json';
+  const file = path.join(outbox, name);
+  fs.writeFileSync(file, JSON.stringify(message));
+  const keptNames = () => fs.readdirSync(path.join(outbox, '.sent')).filter((base) => base.startsWith(`${name}.duplicate-`));
+  const seen = await slowArchive(outbox, name, async () => {
+    assert.equal(await hive.routeOnce(), 0, 'the repeat is not delivered');
+    assert.equal(fs.existsSync(file), false, 'ARCHIVE AWAIT: the pass settled with the repeat still in the outbox');
+    assert.equal(keptNames().length, 1, 'ARCHIVE AWAIT: the repeat is kept in .sent when the pass settles');
+  }, (base) => base.startsWith(`${name}.duplicate-`), () => ({
+    notices: hive.inbox('jim-1').filter((entry) => entry.subject === `[duplicate not delivered] ${name}`).length,
+    inOutbox: fs.existsSync(file)
+  }));
+  assert.deepEqual(seen.held, [{ notices: 0, inOutbox: true }], 'NOTICE ORDER: while the rename was held the sender had no duplicate notice');
+  assert.deepEqual(seen.sync, [], 'ARCHIVE SYNC: no renameSync on the main thread for the repeat');
+  assert.equal(seen.async, 1, 'ARCHIVE SYNC: one fs.promises.rename');
+  assert.ok(seen.turnsDuring > 0, 'ARCHIVE SYNC: main ran while the rename was held');
+  const notices = hive.inbox('jim-1').filter((entry) => entry.subject === `[duplicate not delivered] ${name}`);
+  assert.equal(notices.length, 1, 'one notice to the sender');
+  assert.ok(notices[0].body.includes(`kept as outbox/.sent/${keptNames()[0]}.`), 'ARCHIVE AWAIT: the notice is written after the move, and names the kept file');
+  assert.equal(hive.inbox('god-1').length, 1, 'delivered once');
+  assert.equal(hive.logTail(100).filter((entry) => entry.kind === 'outbox-archive-failed').length, 0);
+});
+
+test('LAG-SYNC-FS-TAIL-108: a rejected outbox file whose bad- move fails is reported as not archived, once, and is archived when .sent is back (Jim S2)', async (t) => {
+  const { hive, outbox } = await floor(t);
+  const sent = path.join(outbox, '.sent');
+  const heldSent = path.join(outbox, '.sent-held');
+  fs.renameSync(sent, heldSent);
+  t.after(() => { if (fs.existsSync(heldSent) && !fs.existsSync(sent)) fs.renameSync(heldSent, sent); });
+  const name = 'rejected-held.json';
+  const file = path.join(outbox, name);
+  fs.writeFileSync(file, JSON.stringify({ to: ['god-1'] }));
+  const notices = () => hive.inbox('jim-1').filter((message) => message.subject.endsWith(name));
+  const rows = (kind) => hive.logTail(200).filter((entry) => entry.kind === kind && entry.file === name);
+  assert.equal(await hive.routeOnce(), 0);
+  assert.equal(fs.existsSync(file), true, 'the move failed (no .sent): the file stays in the outbox');
+  assert.equal(notices().length, 1, 'one notice to the sender');
+  assert.match(notices()[0].body, /It could not be archived yet as bad-rejected-held\.json/, 'ARCHIVED FLAG: the notice says the file was not archived (MUTANT archivedTrue)');
+  assert.doesNotMatch(notices()[0].body, /was archived/);
+  const failed = rows('outbox-reject-archive-failed');
+  assert.equal(failed.length, 1, 'FAIL ROW: the failed move is logged (MUTANT noFailLog)');
+  assert.equal(failed[0].from, 'jim-1');
+  assert.equal(failed[0].reason, rows('outbox-rejected')[0].reason, 'the failure row carries the rejection reason');
+  assert.match(String(failed[0].error), /ENOENT/);
+  assert.deepEqual(rows('outbox-rejected').map((row) => [row.archived, row.notified]), [[false, true]], 'ARCHIVED FLAG: one rejection row, archived false');
+  assert.equal(await hive.routeOnce(), 0);
+  assert.equal(await hive.routeOnce(), 0);
+  assert.equal(notices().length, 1, 'REJECT ONCE: the unchanged stranded file is not rejected again (MUTANT no fingerprint kept)');
+  assert.equal(rows('outbox-rejected').length, 1, 'REJECT ONCE: no second rejection row');
+  assert.equal(rows('outbox-reject-archive-failed').length, 1, 'REJECT ONCE: no second failure row');
+  assert.equal(fs.existsSync(file), true);
+  // The sender rewrites the stranded file (still invalid) once .sent is back: a new payload is judged again and archived.
+  fs.renameSync(heldSent, sent);
+  fs.writeFileSync(file, JSON.stringify({ to: ['god-1'], subject: 'rewritten, still no act' }));
+  assert.equal(await hive.routeOnce(), 0);
+  assert.equal(fs.existsSync(file), false, 'the rewritten file left the outbox');
+  assert.equal(fs.existsSync(path.join(sent, `bad-${name}`)), true, 'and is bad- in .sent');
+  assert.equal(notices().length, 2, 'a changed payload gets its own notice');
+  assert.match(notices()[1].body, /It was archived as bad-rejected-held\.json/);
+  assert.deepEqual(rows('outbox-rejected').map((row) => row.archived), [false, true]);
+  assert.equal(rows('outbox-reject-archive-failed').length, 1);
 });
 
 const ARCHIVE_LOG_NOISE_MUTANTS = [
@@ -382,9 +552,9 @@ async function replacedArchiveFailureLogKiller(t, Manager = HiveManager) {
   });
   const file = path.join(outbox, 'replaced-stuck.json');
   fs.writeFileSync(file, JSON.stringify({ to: 'god-1', act: 'inform', subject: 'first held payload' }));
-  assert.equal(hive.routeOnce(), 1);
+  assert.equal(await hive.routeOnce(), 1);
   fs.writeFileSync(file, JSON.stringify({ to: 'god-1', act: 'inform', subject: 'replacement held payload', body: 'different contents' }));
-  assert.equal(hive.routeOnce(), 1, 'the replacement is a new delivery before its archive fails');
+  assert.equal(await hive.routeOnce(), 1, 'the replacement is a new delivery before its archive fails');
   assert.equal(hive.logTail(100).filter((entry) => entry.kind === 'outbox-archive-failed').length, 2,
     'ARCHIVE FINGERPRINT: changed contents become a newly reported stuck archive');
   assert.equal(hive.logTail(100).filter((entry) => entry.kind === 'outbox-archive-cleared').length, 0,
@@ -399,10 +569,10 @@ async function replacedThenArchivedKiller(t, Manager = HiveManager) {
   t.after(() => { if (fs.existsSync(heldSent) && !fs.existsSync(sent)) fs.renameSync(heldSent, sent); });
   const file = path.join(outbox, 'replaced-then-archived.json');
   fs.writeFileSync(file, JSON.stringify({ to: 'god-1', act: 'inform', subject: 'held original' }));
-  assert.equal(hive.routeOnce(), 1);
+  assert.equal(await hive.routeOnce(), 1);
   fs.writeFileSync(file, JSON.stringify({ to: 'god-1', act: 'inform', subject: 'replacement archives first try', body: 'new' }));
   fs.renameSync(heldSent, sent);
-  assert.equal(hive.routeOnce(), 1);
+  assert.equal(await hive.routeOnce(), 1);
   assert.equal(hive.logTail(100).filter((entry) => entry.kind === 'outbox-archive-cleared').length, 0,
     'ARCHIVE REPLACE CLEAR: a replacement that never stuck must not clear the old failure');
 }
@@ -429,15 +599,15 @@ async function prunedDuplicateArchiveFailureLogKiller(t, Manager = HiveManager) 
   const stableTime = new Date(Math.floor(Date.now() / 1_000) * 1_000);
   fs.utimesSync(file, stableTime, stableTime);
   const first = fs.statSync(file);
-  assert.equal(hive.routeOnce(), 1);
+  assert.equal(await hive.routeOnce(), 1);
   fs.rmSync(file);
-  assert.equal(hive.routeOnce(), 0, 'the absent file prunes its archive-failure state');
+  assert.equal(await hive.routeOnce(), 0, 'the absent file prunes its archive-failure state');
   fs.writeFileSync(file, payload);
   fs.utimesSync(file, new Date(first.mtimeMs), new Date(first.mtimeMs));
   assert.equal(`${fs.statSync(file).size}:${fs.statSync(file).mtimeMs}`, `${first.size}:${first.mtimeMs}`,
     'FIXTURE: the recreated file must retain the old fingerprint to prove pruning');
-  assert.equal(hive.routeOnce(), 0, 'the same bytes are an exact duplicate, whose archive is held');
-  assert.equal(hive.routeOnce(), 0, 'a held duplicate retry must not add another failure row');
+  assert.equal(await hive.routeOnce(), 0, 'the same bytes are an exact duplicate, whose archive is held');
+  assert.equal(await hive.routeOnce(), 0, 'a held duplicate retry must not add another failure row');
   assert.equal(hive.logTail(100).filter((entry) => entry.kind === 'outbox-archive-failed').length, 2,
     'ARCHIVE PRUNE: removal permits the recreated name to report once, including the duplicate path');
 }
@@ -472,7 +642,7 @@ test('a stranded delivered file REPLACED by a new message routes the new payload
   //    remembers this exact file by fingerprint.
   const file = path.join(outbox, 'reused-name.json');
   fs.writeFileSync(file, JSON.stringify({ to: 'god-1', act: 'inform', subject: 'the first message' }));
-  assert.equal(hive.routeOnce(), 1, 'the first message must be delivered before it can be stranded');
+  assert.equal(await hive.routeOnce(), 1, 'the first message must be delivered before it can be stranded');
   assert.equal(hive.inbox('god-1').length, 1);
   assert.equal(fs.existsSync(file), true, 'a failed archive leaves the delivered source in place');
 
@@ -490,7 +660,7 @@ test('a stranded delivered file REPLACED by a new message routes the new payload
 
   // 3. .sent comes back. The new payload must be DELIVERED, not archived as the old one.
   fs.renameSync(heldSent, sent);
-  assert.equal(hive.routeOnce(), 1, 'the replacement is a NEW route, not an archive retry');
+  assert.equal(await hive.routeOnce(), 1, 'the replacement is a NEW route, not an archive retry');
   assert.equal(hive.inbox('god-1').length, 2, 'the second message must REACH the recipient');
   assert.equal(hive.inbox('god-1')[1].subject, 'the SECOND message, same filename',
     'the payload delivered must be the replacement, not a re-send of the first');

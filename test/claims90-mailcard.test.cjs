@@ -19,6 +19,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { nodeEnv } = require('./tools/node-env.cjs');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('./load-ts.cjs');
 
@@ -125,15 +126,15 @@ async function floor(t, cards = ['CARD-ONE', 'CARD-TWO']) {
   process.env.HOME = home;
   process.env.USERPROFILE = home;
   const hive = new HiveManager(() => home);
-  t.after(() => {
-    hive.dispose();
+  t.after(async () => {
+    hive.dispose(); await hive.drainReads();
     for (const [k, v] of Object.entries(prior)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
   });
   await hive.ensureAgent({ id: 'god-1', name: 'Michael', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'jim-1', name: 'Jim', provider: 'claude', cwd: home });
   await hive.ensureAgent({ id: 'pam-1', name: 'Pam', provider: 'claude', cwd: home });
-  for (const id of cards) assert.equal(hive.addTask({ id, title: id, status: 'todo', priority: 'normal', deps: [], humanQA: [] }), true);
+  for (const id of cards) assert.equal(await hive.addTask({ id, title: id, status: 'todo', priority: 'normal', deps: [], humanQA: [] }), true);
   const dir = path.join(hive.root(), 'state', 'mail-cards');
   return { hive, dir, links: () => readLines(path.join(dir, '_links.jsonl')) };
 }
@@ -289,7 +290,7 @@ test('backfill: MailLedger and two-party copies only; a forged inbox file and se
 test('backfill script: refuses the live hive and a hive under the app\'s user data; writes on a copy', (t) => {
   const { root } = fixtureHive(t);
   const script = path.join(__dirname, '..', 'scripts', 'claims-mailcard-backfill.cjs');
-  const run = (env) => spawnSync(process.execPath, [script, '--hive', root, '--now', '2026-10-24T17:53:49Z'], { encoding: 'utf8', env: { ...process.env, ...env } });
+  const run = (env) => spawnSync(process.execPath, [script, '--hive', root, '--now', '2026-10-24T17:53:49Z'], { encoding: 'utf8', env: nodeEnv({ ...process.env, ...env }) });
   const live = run({ MUNDER_HIVE_ROOT: path.dirname(root) });
   assert.equal(live.status, 2);
   assert.match(live.stderr, /never the live hive/);

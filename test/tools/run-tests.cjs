@@ -41,6 +41,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { spawnSync, spawn: spawnAsync } = require('child_process');
+const { nodeEnv } = require('./node-env.cjs');
 
 const TEST_SUFFIX = '.test.cjs';
 const PERF_SUFFIX = '.perf.cjs';
@@ -199,6 +200,19 @@ const startSlots = (env = process.env, cores = os.availableParallelism()) => {
  * temp folder never counts. { root }.
  */
 const TEMP_JAIL_PRELOAD = path.join(__dirname, 'temp-jail-preload.cjs');
+/**
+ * RUNNER-REMOVEJAIL-FOLLOWS-JUNCTIONS-ELECTRON-108: the one remove for a folder this run made (the
+ * temp jail, the start gate). Test files write in both, and a file can leave a junction there that
+ * points outside. On the Electron leg a recursive fs.rmSync deletes THROUGH a Windows junction
+ * (RUNTIME PIN, test/electron-rmsync-link-safe.test.cjs), so the run's own cleanup would empty
+ * the folder the link points at. rmTree (rm-tree.cjs: the app's fs-handle remover) removes a link
+ * as a link and never follows one. It fails closed: with no usable addon it throws, the folder
+ * stays and the run says so. Do not shorten this to a recursive rm.
+ * Pinned on both runtimes by test/runner-cleanup-link-safe-108.test.cjs.
+ */
+function removeRunDir(dir) {
+  require('./rm-tree.cjs').rmTree(dir);
+}
 function prepareTempJail({ dir = os.tmpdir() } = {}) {
   return { root: fs.mkdtempSync(path.join(dir, 'run-tests-temp-')) };
 }
@@ -235,7 +249,35 @@ function prepareStartGate({ dir = os.tmpdir(), slots = startSlots() } = {}) {
   return { slots, dir: fs.mkdtempSync(path.join(dir, 'run-tests-start-')) };
 }
 
-const nodeSpawn = (args, opts) => spawnSync(process.execPath, args, opts);
+// ELECTRON-LEG-RUNNER-SHELL-GUARD-108: the runner does not depend on how the caller's shell started it.
+const REFUSAL_EXIT = 2;
+/** Part 1: the message when this process is Electron that would start as an app (no ELECTRON_RUN_AS_NODE=1),
+ *  else null. Under such a launch every child would be built for a GUI app, not for Node. Pure. */
+function electronLegRefusal({ versions = process.versions, env = process.env } = {}) {
+  if (!versions || !versions.electron || env.ELECTRON_RUN_AS_NODE === '1') return null;
+  return `[test-runner] ELECTRON-LEG-RUNNER-SHELL-GUARD: refusing to start: this is electron.exe (Electron ${versions.electron}) without ELECTRON_RUN_AS_NODE=1, so it would start as an app, not as Node. Set ELECTRON_RUN_AS_NODE=1 for this process only, or run the plain node.`;
+}
+/** Part 2: on Windows the child env carries exactly one path key, spelled PATH (the value of PATH when the caller
+ *  had more than one spelling, else of the first). In place. Other platforms: Path and PATH are two variables. */
+function canonicalPathKey(env, platform = process.platform) {
+  if (platform !== 'win32') return env;
+  const keys = Object.keys(env).filter((k) => k.toUpperCase() === 'PATH');
+  if (!keys.length || (keys.length === 1 && keys[0] === 'PATH')) return env;
+  const value = keys.includes('PATH') ? env.PATH : env[keys[0]];
+  for (const k of keys) delete env[k];
+  env.PATH = value;
+  return env;
+}
+/** Part 3: the plain console Node a test should use (console-node.cjs reads it and checks it): the caller's own
+ *  GUPPY_TEST_CONSOLE_NODE, else this exe on plain node, else node on PATH under Electron; null = none found. */
+function testConsoleNode(env, { versions = process.versions, execPath = process.execPath, platform = process.platform } = {}) {
+  if (env.GUPPY_TEST_CONSOLE_NODE) return env.GUPPY_TEST_CONSOLE_NODE;
+  if (!versions || !versions.electron) return execPath;
+  return require('./console-node.cjs').nodeOnPath(env, platform);
+}
+
+// TEST-EXECPATH-ENV-108: under the Electron leg process.execPath is electron.exe; nodeEnv keeps it node.
+const nodeSpawn = (args, opts) => spawnSync(process.execPath, args, { ...opts, env: nodeEnv(opts && opts.env) });
 
 /** The limit to use: TEST_FILE_TIMEOUT_MS when it is a positive integer, else FILE_TIMEOUT_MS. */
 function fileTimeoutMs(env = process.env) {
@@ -319,7 +361,7 @@ function run({
   startGate = spawn === nodeSpawn && watchdog === startWatchdog ? prepareStartGate : () => null,
   // TEST-TEMP-HYGIENE: the real runs only, as for fileJob. null = no temp check.
   tempJail = spawn === nodeSpawn && watchdog === startWatchdog ? prepareTempJail : () => null,
-  removeJail = (root) => fs.rmSync(root, { recursive: true, force: true }),
+  removeJail = removeRunDir,
   log = (line) => process.stdout.write(`${line}\n`),
   err = (line) => process.stderr.write(`${line}\n`),
   // CLAIMS-PERF-LANE: the serial lane's folder (the CLI passes test/perf); absent = no lane.
@@ -327,6 +369,10 @@ function run({
   // Injected by the runner contract tests; production uses the OS-visible count.
   cores = os.availableParallelism(),
   processEnv = process.env,
+  // ELECTRON-LEG-RUNNER-SHELL-GUARD-108: injected by its tests; production reads this process.
+  platform = process.platform,
+  versions = process.versions,
+  execPath = process.execPath,
   jobRate = selfJobRate,
   // MUTANT-JOURNAL-GATE: the tree's mutant-runner journal (injected by the contract tests).
   mutantJournal = (root) => require('./mutant-runner-helper.cjs').journalState(root),
@@ -373,8 +419,16 @@ function run({
   // TEST-PS-MODCACHE-LEAK: one PowerShell module-cache path in a temp folder for every file, so a
   // PowerShell that a test or the product under test starts never writes it under the repo root.
   // PS-POLICY-TEMP-LEAK: not the PowerShell temp folder; the files' temp jail sets theirs.
+  // RUNNER-NOCOLOR-FORCECOLOR-STDERR: and no colour variable from the caller's shell (colour-env.cjs), so
+  // `node --test` and every file start the same for every caller. psEnv returned a copy: processEnv is untouched.
   const env = require('./ps-env.cjs').psEnv(processEnv, { temp: false });
   delete env.NODE_TEST_CONTEXT;
+  require('./colour-env.cjs').scrubColourEnv(env);
+  // ELECTRON-LEG-RUNNER-SHELL-GUARD-108: exactly PATH, and the plain Node a test runs inside a PTY or as a child.
+  canonicalPathKey(env, platform);
+  const plainNode = testConsoleNode(env, { versions, execPath, platform });
+  if (plainNode) env.GUPPY_TEST_CONSOLE_NODE = plainNode;
+  else err('[test-runner] ELECTRON-LEG-RUNNER-SHELL-GUARD: no plain node on PATH for GUPPY_TEST_CONSOLE_NODE; a test that needs one fails by name');
   // Re-query after psEnv cloning: it preserves the process's job membership and explicit overrides.
   let rateNow;
   try { rateNow = jobRate({ env }); }
@@ -409,8 +463,8 @@ function run({
   try {
     return runGated({ filters, rel, renderRel, env, gate, jail, spawn, cwd, timeoutMs, isTTY, eventsFile, readFile, removeFile, failureFile, writeFailureFile, watchdog, backstop, fileJob, log, err, perfDir, readdir, concurrency, cores });
   } finally {
-    if (gate) { try { fs.rmSync(gate.dir, { recursive: true, force: true }); } catch { /* best effort */ } }
-    if (jail) { try { removeJail(jail.root); } catch (e) { err(`[test-runner] the run's temp folders could not be removed (${e.code || e.message}; a child still holds a file): ${jail.root} (TEST-TEMP-HYGIENE)`); } }
+    if (gate) { try { removeRunDir(gate.dir); } catch (e) { err(`[test-runner] the run's start-gate folder could not be removed (${e.code || e.message}): ${gate.dir}`); } }
+    if (jail) { try { removeJail(jail.root); } catch (e) { err(`[test-runner] the run's temp folders could not be removed (${e.code || e.message}): ${jail.root} (TEST-TEMP-HYGIENE)`); } }
   }
 }
 
@@ -442,13 +496,13 @@ function runGated({ rel, renderRel = [], env, gate, jail = null, spawn, cwd, tim
     err(`[test-runner] per-file jobs are unavailable (${job.why}): a hung file is killed from a process snapshot, which can miss a process born just before the kill (LOAD-FLAKES-178)`);
   }
   const fx = { spawn, cwd, timeoutMs, isTTY, env, readFile, removeFile, watchdog, backstop, jobExe: job.exe, err };
-  const main = rel.length ? runNodeTest({ ...fx, rel, eventsFile, label: '', extraArgs: concurrency < cores ? [`--test-concurrency=${concurrency}`] : [] }) : { res: { status: 0 }, counts: ZERO_COUNTS, failures: [], hung: [] };
-  const render = renderRel.length ? runNodeTest({ ...fx, rel: renderRel, eventsFile: `${eventsFile}.render`, label: 'render lane: ', extraArgs: ['--test-concurrency=1'] }) : { res: { status: 0 }, counts: ZERO_COUNTS, failures: [], hung: [] };
+  const main = rel.length ? runNodeTest({ ...fx, rel, eventsFile, label: '', extraArgs: concurrency < cores ? [`--test-concurrency=${concurrency}`] : [] }) : { res: { status: 0 }, counts: ZERO_COUNTS, failures: [], hung: [], times: [] };
+  const render = renderRel.length ? runNodeTest({ ...fx, rel: renderRel, eventsFile: `${eventsFile}.render`, label: 'render lane: ', extraArgs: ['--test-concurrency=1'] }) : { res: { status: 0 }, counts: ZERO_COUNTS, failures: [], hung: [], times: [] };
   if (gate) log(burstLine(readFile(path.join(gate.dir, 'starts.jsonl')), gate.slots));
   // A child that never started, or was killed by a signal (status null), is a failure, not a pass.
   if (spawnFailed(main.res, '', err) || spawnFailed(render.res, 'render lane: ', err)) {
     if (joinFile) removeFile(joinFile);
-    return totals(1, sumCounts(main.counts, render.counts), 'not run', log, [...main.failures, ...render.failures], { failureFile, writeFailureFile });
+    return totals(1, sumCounts(main.counts, render.counts), 'not run', log, [...main.failures, ...render.failures], { failureFile, writeFailureFile, fileTimes: [...main.times, ...render.times] });
   }
   // A timed-out file fails the run whatever node's own exit code says.
   // TEST-TEMP-HYGIENE: a file that left anything in its temp folder fails the run, as a timed-out one does.
@@ -459,11 +513,11 @@ function runGated({ rel, renderRel = [], env, gate, jail = null, spawn, cwd, tim
   const joinFailed = () => fileJobVerdict({ job, joinFile, strict, readFile, removeFile, log, err });
   if (!perfDir) {
     const n = leaked() + joinFailed();
-    return totals(n && hungCode === 0 ? 1 : hungCode, mergedCounts, 'off', log, mergedFailures, { failureFile, writeFailureFile });
+    return totals(n && hungCode === 0 ? 1 : hungCode, mergedCounts, 'off', log, mergedFailures, { failureFile, writeFailureFile, fileTimes: [...main.times, ...render.times] });
   }
   const lane = runPerfLane({ perfDir, filters, readdir, ...fx, eventsFile: `${eventsFile}.perf`, log });
   const mainCode = leaked() + joinFailed() && hungCode === 0 ? 1 : hungCode;
-  return totals(mainCode !== 0 ? mainCode : lane.code, sumCounts(mergedCounts, lane.counts), lane.state, log, [...mergedFailures, ...lane.failures], { failureFile, writeFailureFile });
+  return totals(mainCode !== 0 ? mainCode : lane.code, sumCounts(mergedCounts, lane.counts), lane.state, log, [...mergedFailures, ...lane.failures], { failureFile, writeFailureFile, fileTimes: [...main.times, ...render.times, ...lane.times] });
 }
 
 /** AV-FILEJOB-FLAG: a run that must keep every file in a job of its own: GUPPY_FILE_JOB_STRICT=1, or
@@ -507,7 +561,7 @@ function fileJobVerdict({ job, joinFile, strict, readFile, removeFile, log, err 
  * per-file backstop (startBackstop, every platform; never node's --test-timeout), the normal reporter on stdout and the file-timeout reporter (which also
  * records the run's summary counts) on `eventsFile`. Timed-out files are named on stderr.
  */
-function runNodeTest({ rel, extraArgs = [], label, spawn, cwd, timeoutMs, isTTY, env, eventsFile, readFile, removeFile, watchdog, backstop = null, jobExe = null, err }) {
+function runNodeTest({ rel, extraArgs = [], label, spawn, cwd, timeoutMs, isTTY, env, eventsFile, readFile, removeFile, watchdog, backstop = null, jobExe = null, err, keepRecords = copyRecords, now = Date.now, saveEvents = savePsEvents }) {
   // The watchdog, the backstop and node --test each write their own record file (node truncates its destination).
   const watchFile = `${eventsFile}.watchdog`;
   const backstopFile = `${eventsFile}.backstop`;
@@ -529,7 +583,9 @@ function runNodeTest({ rel, extraArgs = [], label, spawn, cwd, timeoutMs, isTTY,
     ...rel
   ];
   let res;
+  const legStartMs = now();
   try { res = spawn(args, { cwd, stdio: 'inherit', env: runEnv }); } finally { dog.stop(); if (stop) stop(); }
+  const endedMs = now();
   const events = readFile(eventsFile);
   const failures = failingTests(events);
   const hung = [];
@@ -544,16 +600,49 @@ function runNodeTest({ rel, extraArgs = [], label, spawn, cwd, timeoutMs, isTTY,
   // CLAIMS-LEDGER-W6-SILENT-EXIT: a file that started and never wrote its exit row, and that no
   // timeout of the runner's ended: it was killed from outside (or crashed too hard to run its exit
   // hook). node --test shows only "exitCode: 1" for it, so the cause is said here.
+  // FLAKE-PERF153: when each file started and ended, so a failure can be lined up with its neighbours.
+  const times = backstop ? fileTimeLines(readFile(startsFile)).map((l) => `${label}${l}`) : [];
   const lost = backstop ? endedWithoutExit(readFile(startsFile), readFile(`${startsFile}.kills`))
     .filter((l) => !hung.some((h) => path.resolve(h.file) === path.resolve(l.file))) : [];
+  // RUNNER-KEEP-RECORDS-ON-ABNORMAL-FILE-EXIT-108: a lost file's window lives only in these records;
+  // COPY them aside before the cleanup below (which is unchanged), so it can be matched afterwards.
+  const keptDir = path.join(path.dirname(eventsFile), `kept-${path.basename(eventsFile)}`);
+  let kept = null;
+  // FLAKE-OWN-PROCS-POWERSHELL-EXIT-NEG1-EMPTY-108 (gap C): on a RED leg (a failed or timed-out file) the two
+  // journals are kept too: they are the only record of who stopped or killed what, and the cleanup removes them.
+  const red = failures.length > 0 || hung.length > 0;
+  if (lost.length) {
+    const records = [eventsFile, watchFile, ...(backstop ? [backstopFile, startsFile, `${startsFile}.kills`, `${startsFile}.stops`] : [])];
+    try { kept = keepRecords(keptDir, records); } catch (e) { err(`[test-runner] ${label}could not keep the records in ${keptDir}: ${String(e)}`); }
+  } else if (red && backstop) {
+    try { kept = keepRecords(keptDir, [`${startsFile}.kills`, `${startsFile}.stops`]); } catch (e) { err(`[test-runner] ${label}could not keep the journals in ${keptDir}: ${String(e)}`); }
+    if (kept && !kept.length) kept = null; // a red leg with no journal: nothing to say
+  }
+  // Gap D: a failed own-procs PowerShell lookup left a marker row naming its test file. When that file is red,
+  // save the Windows PowerShell engine start (400) and stop (403) events of the leg window now: the log ages
+  // out in about two days. Evidence only: a save that fails is said and changes nothing else.
+  const redFile = (f) => [...failures, ...hung, ...lost].some((x) => path.resolve(String(x.file || '')) === path.resolve(String(f || '')));
+  const psFails = backstop ? psFailRows(readFile(`${startsFile}.stops`)).filter((r) => redFile(r.file)) : [];
+  if (psFails.length) {
+    for (const r of psFails) err(`[test-runner] ${label}a failed own-procs PowerShell lookup (child pid ${r.psFailed}, ${isoMs(r.startedMs)} to ${isoMs(r.endedMs)}, status ${r.status}) is on a red file: ${r.file}`);
+    try {
+      const saved = saveEvents(keptDir, legStartMs, endedMs);
+      if (saved) err(`[test-runner] ${label}PowerShell engine events 400/403 for the leg window ${isoMs(legStartMs)} to ${isoMs(endedMs)} saved in ${saved} (never removed by the runner; delete it once read)`);
+    } catch (e) { err(`[test-runner] ${label}could not save the PowerShell engine events in ${keptDir}: ${String(e).slice(0, 600)}`); }
+  }
   removeFile(eventsFile);
   removeFile(watchFile);
-  if (backstop) { removeFile(backstopFile); removeFile(startsFile); removeFile(`${startsFile}.kills`); }
+  if (backstop) { removeFile(backstopFile); removeFile(startsFile); removeFile(`${startsFile}.kills`); removeFile(`${startsFile}.stops`); }
   for (const l of lost) {
     err(`[test-runner] ${label}FILE ENDED WITHOUT EXITING (pid ${l.pid}): it was killed from outside or crashed hard, which node --test shows only as an exit code with no test output: ${l.file}`);
     for (const k of l.kills) err(`[test-runner] ${label}  its pid ${l.pid} was named by a kill (${k.via}) from ${k.self ? 'the file itself' : `${k.file || 'an unnamed file'} (pid ${k.pid})`}, ${k.afterMs} ms after it started`);
     if (!l.kills.length) err(`[test-runner] ${label}  no recorded kill names its pid ${l.pid} (a kill made by a process a test file started is not recorded)`);
+    const end = Number.isFinite(l.untilMs) ? `ended before ${isoMs(l.untilMs)}, when a later file started under its pid`
+      : `ended by ${isoMs(endedMs)}, when node --test returned (no exit row)`;
+    err(`[test-runner] ${label}  pid ${l.pid}: born ${isoMs(l.bornMs)} (bornMs ${l.bornMs}); ${end}: ${l.file}`);
   }
+  if (kept && kept.length) err(`[test-runner] ${label}records kept (copied, not moved) in ${keptDir}: ${kept.map((f) => path.basename(f)).join(', ')} (never removed by the runner; delete it once read)`);
+  else if (kept) err(`[test-runner] ${label}no record file existed to keep in ${keptDir}`);
   for (const h of hung) {
     const how = h.by === 'backstop' ? `the runner's backstop killed it at ${backstopMs(timeoutMs)} ms`
       : h.by === 'watchdog' ? 'it never finished; the watchdog killed it' : 'it never finished';
@@ -561,7 +650,7 @@ function runNodeTest({ rel, extraArgs = [], label, spawn, cwd, timeoutMs, isTTY,
   }
   for (const r of bsRows) if (r.kill) err(`[test-runner] ${label}${r.message}: ${r.file}`);
   if (hung.length) err(`[test-runner] ${label}${hung.length} test file(s) timed out - the run FAILS (node --test lists them as cancelled, not failed)`);
-  return { res, hung, counts: runCounts(events), failures };
+  return { res, hung, counts: runCounts(events), failures, times };
 }
 
 /**
@@ -585,10 +674,81 @@ function endedWithoutExit(startsText, killsText = '') {
   lost.push(...live.values());
   const kills = rows(killsText).filter((k) => Array.isArray(k.targets) && Number.isFinite(k.t));
   return lost.map((l) => ({
-    pid: l.pid, file: l.file,
+    pid: l.pid, file: l.file, bornMs: l.bornMs, untilMs: Number.isFinite(l.untilMs) ? l.untilMs : null,
     kills: kills.filter((k) => k.targets.includes(l.pid) && k.t >= l.bornMs && k.t <= l.untilMs)
       .map((k) => ({ via: String(k.via || 'kill'), file: String(k.file || ''), pid: k.pid, self: k.pid === l.pid, afterMs: Math.round(k.t - l.bornMs) })),
   }));
+}
+
+/** ISO time of an epoch-ms value, or the raw value when it is not a time. */
+function isoMs(ms) { try { return new Date(ms).toISOString(); } catch { return String(ms); } }
+
+/**
+ * RUNNER-KEEP-RECORDS-ON-ABNORMAL-FILE-EXIT-108: copy (never move) each record that exists into
+ * `dir`; returns the paths copied. The originals stay for the normal cleanup. The kept folder is
+ * evidence: the runner never removes it (whoever reads it deletes it).
+ */
+function copyRecords(dir, files) {
+  const copied = [];
+  for (const f of files) {
+    if (!fs.existsSync(f)) continue; // no record, no folder: an empty keep leaves nothing behind
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(f, path.join(dir, path.basename(f)));
+    copied.push(f);
+  }
+  return copied;
+}
+
+/** FLAKE-OWN-PROCS-POWERSHELL-EXIT-NEG1-EMPTY-108 (gap D): own-procs' marker rows in <starts>.stops (notePsFailure). */
+function psFailRows(stopsText) {
+  return String(stopsText || '').split(/\r?\n/).map((l) => { try { return JSON.parse(l); } catch { return null; } })
+    .filter((r) => r && typeof r === 'object' && Number.isInteger(r.psFailed) && typeof r.file === 'string');
+}
+
+/**
+ * The script of savePsEvents: the 400 and 403 rows of the Windows PowerShell log between two epoch-ms times, as a JSON array.
+ * `pid` is the record's own ProcessId, to tie a 400/403 pair to the failed child; this classic log may carry none
+ * (null or 0), and then the tie is by time and the message's HostApplication only.
+ */
+function psEventsScript(fromMs, toMs) {
+  return `$from = [DateTimeOffset]::FromUnixTimeMilliseconds(${Math.floor(fromMs)}).LocalDateTime
+$to = [DateTimeOffset]::FromUnixTimeMilliseconds(${Math.ceil(toMs)}).LocalDateTime
+$ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Windows PowerShell'; Id = 400, 403; StartTime = $from; EndTime = $to } -ErrorAction SilentlyContinue)
+$rows = @($ev | ForEach-Object { [pscustomobject]@{ t = $_.TimeCreated.ToUniversalTime().ToString('o'); id = $_.Id; record = $_.RecordId; pid = $_.ProcessId; message = $_.Message } })
+if ($rows.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $rows -Compress }`;
+}
+
+/**
+ * Gap D: write the Windows PowerShell engine start/stop events of [fromMs - 5 s, toMs + 5 s] to
+ * <dir>/ps-events-400-403.json and return that path (null off win32). Through own-procs' runPowershell (psEnv,
+ * 60 s cap, no retry); it throws when the query fails. `run` and `write` are for tests.
+ */
+function savePsEvents(dir, fromMs, toMs, { platform = process.platform, run = (s) => require('./own-procs.cjs').runPowershell(s), write = (d, f, text) => { fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(f, text); } } = {}) {
+  if (platform !== 'win32') return null;
+  const out = String(run(psEventsScript(fromMs - 5000, toMs + 5000)));
+  JSON.parse(out); // a reply that is not JSON is a failed save, said by the caller
+  const file = path.join(dir, 'ps-events-400-403.json');
+  write(dir, file, out);
+  return file;
+}
+
+/**
+ * FLAKE-PERF153: one line per test file from the start rows (file-backstop-preload's { pid, bornMs, file })
+ * and the exit rows ({ pid, exited, endMs }): "file-times pid <pid> <file> start <ISO> end <ISO | never> ms <n | ->" (the file is not last: a line ending in a test path reads as a report of that file),
+ * ordered by start. A start with no exit row ends "never" (a killed file); a later start under the same pid
+ * is a different file. Tooling only: nothing reads these lines back.
+ */
+function fileTimeLines(startsText) {
+  const rows = String(startsText || '').split(/\r?\n/).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  const files = []; const live = new Map();
+  for (const r of rows) {
+    if (!Number.isInteger(r.pid)) continue;
+    if (r.exited) { const f = live.get(r.pid); if (f && Number.isFinite(r.endMs)) f.endMs = r.endMs; live.delete(r.pid); continue; }
+    if (!Number.isFinite(r.bornMs)) continue;
+    const f = { pid: r.pid, file: String(r.file || ''), bornMs: r.bornMs, endMs: null };
+    files.push(f); live.set(r.pid, f);
+  }
+  return files.sort((a, b) => a.bornMs - b.bornMs).map((f) => `file-times pid ${f.pid} ${f.file} start ${new Date(f.bornMs).toISOString()} end ${f.endMs === null ? 'never' : new Date(f.endMs).toISOString()} ms ${f.endMs === null ? '-' : f.endMs - f.bornMs}`);
 }
 
 /** A spawn error or a signal death: logged, and true (the run failed). */
@@ -600,7 +760,7 @@ function spawnFailed(res, label, err) {
 
 /** CLAIMS-PERF-LANE: every *.perf.cjs, serially (--test-concurrency=1), after the parallel run. */
 function runPerfLane({ perfDir, filters, readdir, spawn, cwd, timeoutMs, isTTY, env, eventsFile, readFile, removeFile, watchdog, backstop = null, jobExe = null, log, err }) {
-  const none = { code: 0, counts: ZERO_COUNTS, state: 'skipped', failures: [] };
+  const none = { code: 0, counts: ZERO_COUNTS, state: 'skipped', failures: [], times: [] };
   if (filters.length) {
     log(`[test-runner] perf lane SKIPPED: a filtered run (${filters.join(', ')}); run the full suite (npm test) for the wall-clock gates`);
     return none;
@@ -618,11 +778,11 @@ function runPerfLane({ perfDir, filters, readdir, spawn, cwd, timeoutMs, isTTY, 
   log(`[test-runner] perf lane: running ${files.length} wall-clock file(s) serially (--test-concurrency=1), after the parallel suite (per-file limit ${timeoutMs} ms)`);
   const rel = files.map((n) => path.join(path.relative(cwd, perfDir) || '.', n));
   const lane = runNodeTest({ rel, extraArgs: ['--test-concurrency=1'], label: 'perf lane ', spawn, cwd, timeoutMs, isTTY, env, eventsFile, readFile, removeFile, watchdog, backstop, jobExe, err });
-  if (spawnFailed(lane.res, 'perf lane ', err)) return { code: 1, counts: lane.counts, state: 'fail', failures: lane.failures };
+  if (spawnFailed(lane.res, 'perf lane ', err)) return { code: 1, counts: lane.counts, state: 'fail', failures: lane.failures, times: lane.times };
   const code = lane.hung.length && lane.res.status === 0 ? 1 : lane.res.status;
   if (code !== 0) err('[test-runner] the perf lane FAILED (a wall-clock gate, measured serially)');
   else log('[test-runner] perf lane passed');
-  return { code, counts: lane.counts, state: code === 0 ? 'pass' : 'fail', failures: lane.failures };
+  return { code, counts: lane.counts, state: code === 0 ? 'pass' : 'fail', failures: lane.failures, times: lane.times };
 }
 
 // CLAIMS-PERF-LANE totals: node --test's own summary counts ('tests N', 'pass N', ...), recorded by
@@ -664,7 +824,8 @@ function failingTests(text) {
 /** Prints the one totals line and returns `code`. Unknown counts print as '?'. */
 function totals(code, counts, laneState, log, failures = [], {
   failureFile = () => path.join(os.tmpdir(), `run-tests-failures-${process.pid}-${Date.now()}.json`),
-  writeFailureFile = (p, text) => fs.writeFileSync(p, text, 'utf8')
+  writeFailureFile = (p, text) => fs.writeFileSync(p, text, 'utf8'),
+  fileTimes = []
 } = {}) {
   const n = (k) => (counts[k] === null ? '?' : String(counts[k]));
   if (failures.length) {
@@ -674,6 +835,12 @@ function totals(code, counts, laneState, log, failures = [], {
     try {
       writeFailureFile(output, `${JSON.stringify(failures, null, 2)}\n`);
       log(`[test-runner] failing-test list written to ${output}`);
+      // FLAKE-PERF153: when each file started and ended, in a file beside the failure file (never on stderr: it names healthy files).
+      if (fileTimes.length) {
+        const timesPath = `${output.replace(/\.json$/, '')}.file-times.txt`;
+        writeFailureFile(timesPath, `${fileTimes.join('\n')}\n`);
+        log(`[test-runner] file-times: ${timesPath}`);
+      }
     } catch (e) {
       log(`[test-runner] could not write failing-test list: ${String(e)}`);
     }
@@ -682,9 +849,12 @@ function totals(code, counts, laneState, log, failures = [], {
   return code;
 }
 
-module.exports = { startBackstop, BACKSTOP_PRELOAD, runNodeTest, endedWithoutExit,prepareFileJob, pruneFileJobs, FILE_JOB_DIR, FILE_JOB_PRELOAD, fileJobStrict, jobJoinFailures, fileJobVerdict, prepareTempJail, TEMP_JAIL_PRELOAD, tempLeaks, reportTempLeaks,prepareStartGate, startSlots, cappedCores, selfJobRate, HEAVYJOB_HELPER, CPU_RATE_50_PERCENT, START_GATE_PRELOAD, burstLine, selectTestFiles, discoverTestFiles, renderLaneFiles, FEATURE_TEST_DIRS, run, runPerfLane, runCounts, failingTests, TEST_SUFFIX, PERF_SUFFIX, FILE_TIMEOUT_MS, fileTimeoutMs, timedOutFiles, watchdogPollMs, backstopMs, BACKSTOP_MIN_MARGIN_MS, WATCHDOG };
+module.exports = { psFailRows, psEventsScript, savePsEvents, startBackstop, BACKSTOP_PRELOAD, runNodeTest,endedWithoutExit, fileTimeLines, totals, prepareFileJob, pruneFileJobs, FILE_JOB_DIR, FILE_JOB_PRELOAD, fileJobStrict, jobJoinFailures, fileJobVerdict, prepareTempJail, removeRunDir, TEMP_JAIL_PRELOAD, tempLeaks, reportTempLeaks,prepareStartGate, startSlots, cappedCores, selfJobRate, HEAVYJOB_HELPER, CPU_RATE_50_PERCENT, START_GATE_PRELOAD, burstLine, selectTestFiles, discoverTestFiles, renderLaneFiles, FEATURE_TEST_DIRS, run, runPerfLane, runCounts, failingTests, TEST_SUFFIX, PERF_SUFFIX, FILE_TIMEOUT_MS, fileTimeoutMs, timedOutFiles, watchdogPollMs, backstopMs, BACKSTOP_MIN_MARGIN_MS, WATCHDOG, REFUSAL_EXIT, electronLegRefusal, canonicalPathKey, testConsoleNode };
 
 if (require.main === module) {
+  // ELECTRON-LEG-RUNNER-SHELL-GUARD-108: first, before anything reads the tree or starts a child.
+  const refusal = electronLegRefusal();
+  if (refusal) { fs.writeSync(2, `${refusal}\n`); process.exit(REFUSAL_EXIT); }
   const repoRoot = path.resolve(__dirname, '..', '..');
   // WORKTREE-NATIVE-BUILD-GAP: a tree missing its native builds or the patched xterm addon
   // produced false reds and an uncapped run; refuse it up front (tools/worktree-setup.cjs fixes it).

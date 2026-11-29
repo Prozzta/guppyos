@@ -13,9 +13,11 @@ require('./tools/mutant-runner-helper.cjs').gate(__filename);
  */
 const test = require('node:test');
 const assert = require('node:assert');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const own = require('./tools/own-procs.cjs');
+const { psEnv } = require('./tools/ps-env.cjs');
 const { dueFiles, killTree } = require('./tools/file-watchdog.cjs');
 const { readSource, codeOnly } = require('./read-source.cjs');
 
@@ -32,6 +34,41 @@ const TABLE = [
 ];
 /** Fake deps that record every kill; `now` is the table at kill time (default: unchanged). */
 const deps = (now = TABLE) => { const kills = []; return { kills, lookup: (pids) => now.filter((r) => pids.includes(r.pid)), kill: (rows) => kills.push(...rows.map((r) => r.pid)) }; };
+
+/**
+ * FLAKE-PTY-CLOSETREE-PIDREUSE-ELECTRON-FILE-CRASH-108: the raced script has no identity check, so it stops whatever
+ * process has the pid. It ran on the pids of exited cmd.exe children, which Windows may give to a new process at once (a
+ * test file of the same run, which then dies with exit -1, no output and no .stops row, since this file runs the script
+ * itself). It now takes only a pid Windows never assigns (pids are assigned as multiples of 4, so 4n+2). That is safe
+ * ONLY because the script's Stop-Process -Id looks the exact id up among the enumerated processes (.NET GetProcessById)
+ * and finds none. process.kill, taskkill /pid and a raw OpenProcess ignore the low 2 bits, so there 4n+2 would hit the
+ * live pid 4n: these rows must never go to any other kill path. The one other row allowed is Idle (pid 0), which
+ * Stop-Process can never stop.
+ */
+const NEVER_ASSIGNED = (n) => 4 * n + 2;
+const neverAssignedRow = (n) => R(NEVER_ASSIGNED(n), 0, 1, 'cmd.exe');
+function racedStopScript(rows) {
+  for (const r of rows) {
+    const idle = r.pid === 0 && r.name === 'Idle';
+    assert.ok(idle || (Number.isInteger(r.pid) && r.pid > 0 && r.pid % 4 === 2),
+      `racedStopScript stops with no identity check, so it only takes a pid Windows never assigns (4n+2; safe only under Stop-Process -Id's exact-id lookup, never another kill path) or Idle; got ${r.pid}`);
+  }
+  const script = own.stopScript(rows);
+  const identity = /if \(\$q -and [^\n]*\) \{\n/;
+  assert.strictEqual((script.match(new RegExp(identity.source, 'g')) || []).length, 1, 'the identity branch is replaced exactly once to model exit-after-check');
+  return script.replace(identity, 'if ($true) {\n');
+}
+
+function runStopScript(script) {
+  const body = `$ProgressPreference = 'SilentlyContinue'\n${script}`;
+  try {
+    return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(body, 'utf16le').toString('base64')],
+      { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024, timeout: 60_000, env: psEnv() });
+  } catch (error) {
+    error.message += `\n${String(error.stderr || '').trim()}`;
+    throw error;
+  }
+}
 
 test('a child is created at or after its parent: an OLDER process naming the parent is not a child', () => {
   const kids = own.childrenOf(TABLE, { pid: 5000, created: T });
@@ -125,11 +162,40 @@ test('stopIfSame: the PowerShell that stops checks the name AND the CreationDate
   const s = scripts[0];
   assert.match(s, /^\$list = '\[.*\]' \| ConvertFrom-Json\r?\nforeach \(\$t in \$list\) \{/, 'assigned first: PS 5.1 pipes the array as ONE object');
   assert.match(s, /\$q = Get-CimInstance Win32_Process -Filter "ProcessId=\$\(\$t\.pid\)"/);
-  assert.match(s, /if \(\$q -and \$q\.Name -eq \$t\.name -and \(\[DateTimeOffset\]\$q\.CreationDate\)\.ToUnixTimeMilliseconds\(\) -eq \$t\.created\) \{ Stop-Process -Id \$t\.pid /);
+  assert.match(s, /if \(\$q -and \$q\.Name -eq \$t\.name -and \(\[DateTimeOffset\]\$q\.CreationDate\)\.ToUnixTimeMilliseconds\(\) -eq \$t\.created\) \{\s*try \{ Stop-Process -Id \$t\.pid /);
   assert.match(s, /"created":1792000000300/);
   assert.match(s, /o''dd\.exe/, 'quotes escaped for the single-quoted PowerShell string');
   own.stopIfSame([], (x) => scripts.push(x));
   assert.strictEqual(scripts.length, 1, 'no rows: no PowerShell');
+});
+
+test('stopIfSame: a process that exits after the identity check is success, while another stop failure still escapes', { skip: process.platform !== 'win32' && 'win32 only' }, () => {
+  const scripts = [];
+  own.stopIfSame([R(6000, 5000, T + 300, 'conhost.exe')], (s) => scripts.push(s));
+  const s = scripts[0];
+  assert.match(s, /Stop-Process -Id \$t\.pid -Force -ErrorAction Stop/, 'the race is a terminating error we can classify');
+  assert.match(s, /FullyQualifiedErrorId -like 'NoProcessFoundForGivenId,\*'/, 'only an already-gone process is success');
+  assert.match(s, /catch \{[\s\S]*?throw[\s\S]*?\}/, 'any other Stop-Process failure still escapes');
+});
+
+test('stopIfSame: an already-gone verified PID exits zero, but Idle still names its real stop failure', { skip: process.platform !== 'win32' && 'win32 only' }, () => {
+  const gone = neverAssignedRow(1_000_000);
+  assert.doesNotThrow(() => runStopScript(racedStopScript([gone])), 'the one-row lookup-to-stop race is success');
+  assert.doesNotThrow(() => runStopScript(racedStopScript([gone, neverAssignedRow(1_000_001)])), 'every already-gone row in one list is success');
+  assert.throws(() => runStopScript(racedStopScript([R(0, 0, 0, 'Idle')])), /Idle|CouldNotStopProcess/, 'a real Stop-Process failure still identifies itself');
+});
+
+test('the raced stop script refuses a pid a real process can hold, before any PowerShell starts', { skip: process.platform !== 'win32' && 'win32 only' }, () => {
+  // the premise the gone rows rest on: a real pid (this process's, its parent's) is a multiple of 4
+  assert.deepStrictEqual([process.pid % 4, process.ppid % 4], [0, 0], 'Windows pids are multiples of 4');
+  // why the rows may go to Stop-Process -Id only: the kernel masks the low 2 bits, so a 4n+2 pid opens the live 4n
+  // (signal 0 kills nothing)
+  assert.doesNotThrow(() => process.kill(process.pid + 2, 0), 'process.kill resolves pid+2 to this process');
+  for (const pid of [process.pid, process.ppid, 4, 8, 1, 3, -2, 2.5]) {
+    assert.throws(() => racedStopScript([R(pid, 0, 1, 'cmd.exe')]), /only takes a pid Windows never assigns/, `pid ${pid} is refused`);
+  }
+  assert.throws(() => racedStopScript([neverAssignedRow(5), R(process.pid, 0, 1, 'node.exe')]), /never assigns/, 'one live pid in the list refuses the list');
+  assert.throws(() => racedStopScript([R(0, 0, 0, 'cmd.exe')]), /never assigns/, 'pid 0 is allowed only as Idle');
 });
 
 test('watchdog: an OLDER node --test or test-file process under a recycled pid is not due', () => {
@@ -231,7 +297,16 @@ const PPID_ALLOW = {
   'heavy-job-lock.test.cjs': [/ParentProcessId/],                                     // parse fixtures
   'layer-b-codex-argv.test.cjs': [/c\.ppid === x\.pid/],                              // a fake table
   // INT 1.1.103 (BARE-NODE-TEST-NO-OWNER): a listing narrowed by ParentProcessId, then own-procs' childrenOf (birth-checked)
-  'bare-node-test-owner.test.cjs': [/own\.childrenOf\(own\.processTable\(`ParentProcessId = \$\{c\.pid\}`\), c\)/]
+  'bare-node-test-owner.test.cjs': [/own\.childrenOf\(own\.processTable\(`ParentProcessId = \$\{c\.pid\}`\), c\)/],
+  // HEAVY-JOB-CREATE-TIMEOUT-UNHELD-108 W8 LIVE: the same shape (a narrowed listing, then childrenOf against the looked-up child)
+  'heavy-job-create-timeout-108.test.cjs': [/childrenOf\(processTable\(`ParentProcessId=\$\{child\.pid\}`\), me\)/],
+  // PTY-CONHOST-LEAK-NATIVE: the console hosts of one process, each with its CreationDate check on the same line
+  // (no older than the parent itself; for a manager that has ended, no older than the time taken before it started)
+  'pty-conhost-leak-native.test.cjs': [/ParentProcessId=\$\{process\.pid\}" \| Where-Object \{ \$_\.CreationDate -ge \$me\.CreationDate \}/,
+    /ParentProcessId=\$\{parent\}" \| Where-Object \{ \$_\.CreationDate -ge \[DateTimeOffset\]::FromUnixTimeMilliseconds\(\$\{born\}\)\.LocalDateTime \}/,
+    // CONHOST-LEAK-NATIVE-CLEANUP-KILL-IDENTITY-108: endOwnHost's check of ONE process under a held handle, its
+    // parent and its start time (no older than the time taken before the terminal started) on the same line
+    /\$row\.ParentProcessId -ne \$\{parent\} -or \$ms -lt \$\{born\} -or /]
 };
 test('PIN (all of test/): no tree walk by ParentProcessId alone outside own-procs (an allow-list, each entry a listing or checked)', () => {
   const bad = hits(PPID).filter((h) => !(PPID_ALLOW[h.file] || []).some((re) => re.test(h.text)));
@@ -253,7 +328,10 @@ test('PIN: no process.kill of a recorded or listed pid in the fixed files (proce
 
 test('own-procs, real (win32): kills a tree of TWO children it started, and not one recorded with a LATER-reused birth', { timeout: 60_000, skip: process.platform !== 'win32' && 'win32 only' }, async () => {
   const { spawn } = require('node:child_process');
-  const start = () => { const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true }); return { c, rec: { pid: c.pid, bornMs: Date.now(), name: 'node.exe' }, exit: new Promise((r) => c.once('exit', r)) }; };
+  // ELECTRON-LEG-HARNESS-ENV-108: the recorded name is the image actually spawned (electron.exe on the
+  // Electron leg, where a hard-coded node.exe made every row a stranger and stillOurs null).
+  const IMAGE = path.basename(process.execPath);
+  const start = () => { const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true }); return { c, rec: { pid: c.pid, bornMs: Date.now(), name: IMAGE }, exit: new Promise((r) => c.once('exit', r)) }; };
   const a = start(), b = start(), keep = start();
   try {
     await new Promise((r) => setTimeout(r, 500));

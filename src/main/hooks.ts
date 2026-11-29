@@ -18,7 +18,8 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { isAbsolute, join } from 'node:path';
 import { Notification, type WebContents } from 'electron';
 import type { HiveManager } from './hive';
-import { classifyCommand, classifyHeavy, codexDefaultShell, codexShellKind, commandFromToolInput, heavyCommandOf, isBackground, scriptReaderFor, type ClassifyCtx, type HeavyJobLock, type HeavyLeaseRequest, type ShellKind } from './heavyJob';
+import { HeavyFileCache, type HeavyFile } from './heavyFiles';
+import { classifyCommand, classifyHeavy, codexDefaultShell, codexShellKind, commandFromToolInput, heavyCommandOf, HEAVY_SCRIPT_MAX_BYTES, isBackground, scriptReaderFor, type ClassifyCtx, type HeavyJobLock, type HeavyLeaseRequest, type ShellKind } from './heavyJob';
 import { compactCarryText, readPathOf, type CarryCard, type CarryObligation, type CompactHealthWatch } from './compactHealth';
 import { modelForHiveSpawn, type HarnessConfig } from './config';
 import { TOOL_OUTPUT_CAP_READ, capForCommand, commandOf, condenseOutput, effectiveCap, isReadCommand, outputText, shouldCondense, type BashLikeResponse } from './toolOutputCondense';
@@ -29,7 +30,7 @@ import { estimateCostUsd } from './pricing';
 import { classifyAgyStatusLine, normalizeClaudeStatusLine, type AgyStatusTick } from './capacityNormalize';
 import { agyAccountScope, claudeAccountScope } from './capacityScope';
 import { CodexRolloutCapacitySource } from './codexRolloutCapacity';
-import { CodexThreadRollouts, HIVE_HOOK_TOOL, MCP_SERVER_NAME, isCmdShell, pendingExecCommands, pendingExecShell, pendingExecWorkdir, rebuildToolHook, templatedToolInput, turnCwd } from './codexHookMcp';
+import { CodexThreadRollouts, HIVE_HOOK_TOOL, MCP_SERVER_NAME, isCmdShell, pendingApplyPatch, pendingExecCommands, pendingExecShell, pendingExecWorkdir, rebuildToolHook, templatedToolInput, turnCwd } from './codexHookMcp';
 import { withoutJoinLine, type HeavyJobs } from './heavyCpu';
 import type { CapacityObservation } from '../shared/providerCapacity';
 import { CODEX_INBOX_WAKE_SENTINEL } from '../shared/hiveNudge';
@@ -38,7 +39,7 @@ import { MAIL_STALE_EPOCH_MS, MAIL_UNCONFIRMED_FALLBACK_AFTER, type MailEntry, t
 import {
   MAIL_EVIDENCE_SCAN_BACK_BYTES, MAIL_EVIDENCE_SCAN_MAX_BYTES, MAIL_JOINED_BUDGET, MAIL_PIPE_HOOK_TIMEOUT_MS,
   buildMailBlock, buildMailHeaders, effectiveMailCap, escapeMailText, isSlashPrompt, mailBudgetFor, mailCapCut, mailCapExempt, mailChannelMode,
-  mailEvidenceIn, mailEvidenceKind, mailLatencyLimitMs, mailSurfaceEvents, readFileWindow, shimElapsedMs,
+  mailEvidenceIn, mailEvidenceKind, mailLatencyAloneConfirms, mailLatencyLimitMs, mailSurfaceEvents, readFileWindow, shimElapsedMs,
   type MailBlock, type MailBlockItem, type MailChannelMode, type MailEvidenceKind
 } from './mailSurface';
 import { ALWAYS_WAKE_SENDERS } from '../shared/mailWakeClass';
@@ -162,6 +163,9 @@ interface HookPayload {
    *  the transport it came over. Never trusted from the sender (overwritten). */
   seq?: number;
   transport?: HookTransport;
+  /** HEAVY-JOB-CREATE-TIMEOUT-UNHELD-108: when the hook arrived (epoch ms), stamped with the transport
+   *  (the pipe: when its first byte came, less the shim's own time). Never trusted from the sender. */
+  arrived_ms?: number;
   /** Codex PostToolUse over MCP: the tool's output, rebuilt from the rollout. */
   tool_response?: unknown;
   /** HOOK-BROKER P3: the rollout did not (yet) hold this tool hook's item, so tool_name /
@@ -179,6 +183,10 @@ interface HookPayload {
   /** HEAVY-CPU-OPTIONS-191: that call asked for Windows cmd as its shell (its literal `shell` in the
    *  rollout), so its join line takes cmd's own separator. */
   hook_cmd_shell?: boolean;
+  /** HEAVY-LOCK-CODEX-APPLYPATCH-AS-BASH: that input is an apply_patch's patch text (the rollout
+   *  shows the pending apply_patch): an edit, so the heavy lock does not read it as a command.
+   *  Honoured from Codex's MCP hook only. */
+  hook_patch?: boolean;
   /** HEAVY-LOCK-FALSE-NEGATIVES (Andy, item 1): the shell a Codex call's text runs in, for the heavy
    *  classifier: its exec_command's literal `shell`, else Codex's default (PowerShell on Windows);
    *  a write_stdin writes to that default shell. Absent = unknown (cmd, computed, or not found). */
@@ -308,7 +316,7 @@ export const HOOK_HTTP_RELISTEN_DELAYS_MS = [250, 1_000, 2_000, 5_000, 10_000, 1
 /** The broker's URLs: /hook/<agentId>/<32-hex token> (Claude HTTP hooks),
  *  /mcp/<agentId>/<token> (Codex mcp_tool hooks, P3) and /ledger/<agentId>/<token> (the
  *  `ledger` command, READS-181 A: the same per-spawn token, so the caller cannot be forged). */
-const HOOK_ROUTE = /^\/(hook|mcp|status|ledger|term|claims)\/([^/?#]+)\/([0-9a-f]{32})$/;
+const HOOK_ROUTE = /^\/(hook|mcp|status|ledger|scratch|term|claims)\/([^/?#]+)\/([0-9a-f]{32})$/;
 /** HEAVY-LOCK-OPAQUE-SCRIPT-196: /heavy/<agentId>/<token>, the heavy preload's lease requests (the same
  *  per-spawn token; the preload derives it from HIVE_LEDGER_URL). */
 const HEAVY_ROUTE = /^\/(heavy)\/([^/?#]+)\/([0-9a-f]{32})$/;
@@ -519,7 +527,13 @@ export class HookServer {
      *  that parsed is exactly as suspect as the half that did not" is the rule this
      *  normaliser is already built on. HookServer still knows nothing about pools, wake
      *  or admission; it hands over the canonical record and the caller routes it. */
-    private onAgyTick?: (agentId: string | null, tick: AgyStatusTick) => void
+    private onAgyTick?: (agentId: string | null, tick: AgyStatusTick) => void,
+    /** FLAKE-AGY-QUOTA-TICK-WAIT - the RECEIPT clock of an Antigravity statusline tick, and of
+     *  nothing else. The product never passes it, so receipt is `Date.now()` as before (called
+     *  late, not captured, so a test that mocks `Date` still sees its own clock). A test passes
+     *  one so the time a tick spends crossing the pipe cannot age it past
+     *  AGY_RESET_TOLERANCE_MS, and so the limit itself can be pinned at an exact instant. */
+    private agyReceiptNow: () => number = () => Date.now()
   ) {
     // Jim LOW residual: a (re)spawn rewrites the agent's registry entry, possibly with a DIFFERENT
     // provider; the cached provider must not outlive it (the very next hook reads the new one).
@@ -599,7 +613,7 @@ export class HookServer {
         let res: unknown = {};
         let claims: MailClaim[] = [];
         void (async () => {
-          try { res = await this.handleWithClaimContext(this.stampArrival(payload, 'pipe')); claims = this.takeMailClaims(); } catch { res = {}; }
+          try { res = await this.handleWithClaimContext(this.stampArrival(payload, 'pipe', receivedAt - shimMs)); claims = this.takeMailClaims(); } catch { res = {}; }
           this.watchMailFlush(conn, claims, receivedAt - shimMs);
           if (payload.munder_part === 'briefing') this.watchBriefingFlush(conn, payload, res, receivedAt - shimMs);
           conn.end(JSON.stringify(res ?? {}));
@@ -664,6 +678,12 @@ export class HookServer {
   private ledgerHandler: LedgerHttpHandler | null = null;
   setLedgerHandler(h: LedgerHttpHandler | null): void {
     this.ledgerHandler = h;
+  }
+
+  /** SCRATCH-DISK-REAP-108: managed _work lifecycle, on the per-spawn token. */
+  private scratchHandler: LedgerHttpHandler | null = null;
+  setScratchHandler(h: LedgerHttpHandler | null): void {
+    this.scratchHandler = h;
   }
 
   /** GOD-TERMINAL-CONTROL: set by main; null = the term route answers 404. The caller is the agent
@@ -765,12 +785,12 @@ export class HookServer {
 
   private onClaims(agentId: string, raw: Buffer, reply: (status: number, body: unknown) => void): void {
     const handler = this.claimsHandler;
-    if (!handler) { reply(404, { ok: false, line: 'refused: claims bootstrap is not available in this build' }); return; }
+    if (!handler) { reply(404, { ok: false, line: 'refused: the claims command is not available in this build' }); return; }
     let body: unknown;
     try { body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw).replace(/^ï»¿/, '') || '{}'); } catch {
       reply(400, { ok: false, line: 'refused: the input is not valid UTF-8 JSON' }); return;
     }
-    const failed = (e: unknown): void => reply(500, { ok: false, line: `refused: claims bootstrap failed (${String(e).slice(0, 160)})` });
+    const failed = (e: unknown): void => reply(500, { ok: false, line: `refused: the claims command failed (${String(e).slice(0, 160)})` });
     try { Promise.resolve(handler(agentId, body)).then((r) => reply(r.status, r.body), failed); } catch (e) { failed(e); }
   }
 
@@ -799,6 +819,17 @@ export class HookServer {
     }
     // CLAIM-LEDGER W6 (G6.6): at level 'writer' the memory part is an async claim append.
     const failed = (e: unknown): void => reply(500, { ok: false, line: `refused: the ledger failed (${String(e).slice(0, 160)})` });
+    try { Promise.resolve(handler(agentId, body)).then((r) => reply(r.status, r.body), failed); } catch (e) { failed(e); }
+  }
+
+  private onScratch(agentId: string, raw: Buffer, reply: (status: number, body: unknown) => void): void {
+    const handler = this.scratchHandler;
+    if (!handler) { reply(404, { ok: false, line: 'refused: scratch is not available in this build' }); return; }
+    let body: unknown;
+    try { body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw).replace(/^\uFEFF/, '')); } catch {
+      reply(400, { ok: false, line: 'refused: the input is not valid UTF-8 JSON' }); return;
+    }
+    const failed = (e: unknown): void => reply(500, { ok: false, line: `refused: scratch failed (${String(e).slice(0, 160)})` });
     try { Promise.resolve(handler(agentId, body)).then((r) => reply(r.status, r.body), failed); } catch (e) { failed(e); }
   }
 
@@ -995,7 +1026,7 @@ export class HookServer {
     const chunks: Buffer[] = [];
     let size = 0;
     let tooBig = false;
-    const bodyMax = route === 'ledger' ? LEDGER_HTTP_BODY_MAX : route === 'term' ? TERM_HTTP_BODY_MAX : route === 'claims' ? CLAIMS_HTTP_BODY_MAX : HOOK_HTTP_BODY_MAX;
+    const bodyMax = route === 'ledger' || route === 'scratch' ? LEDGER_HTTP_BODY_MAX : route === 'term' ? TERM_HTTP_BODY_MAX : route === 'claims' ? CLAIMS_HTTP_BODY_MAX : HOOK_HTTP_BODY_MAX;
     req.on('data', (d: Buffer) => {
       if (tooBig) return;
       size += d.length;
@@ -1018,6 +1049,7 @@ export class HookServer {
         return;
       }
       if (route === 'ledger') { this.onLedger(agentId, Buffer.concat(chunks), reply); return; }
+      if (route === 'scratch') { this.onScratch(agentId, Buffer.concat(chunks), reply); return; }
       if (route === 'term') { this.onTerm(agentId, Buffer.concat(chunks), reply); return; }
       if (route === 'claims') { this.onClaims(agentId, Buffer.concat(chunks), reply); return; }
       if (route === 'heavy') { this.onHeavy(agentId, Buffer.concat(chunks), reply, () => res.destroyed || res.writableEnded); return; }
@@ -1157,6 +1189,8 @@ export class HookServer {
     const ti = event === 'PreToolUse' ? templatedToolInput(args.ti) : undefined;
     if (ti) p.hook_tool_input = ti;
     if (ti && tail && typeof ti.command === 'string' && isCmdShell(pendingExecShell(tail, ti.command))) p.hook_cmd_shell = true;
+    // HEAVY-LOCK-CODEX-APPLYPATCH-AS-BASH: the template names no tool; an apply_patch's `command` is its patch text.
+    if (ti && tail && typeof ti.command === 'string' && pendingApplyPatch(tail, ti.command)) p.hook_patch = true;
     // HEAVY-LOCK-SINGLE-FILE-DENIAL-198: a Codex hook carries no cwd. The heavy lock reads a
     // relative script against the folder the call runs in: its workdir, else the turn's cwd as
     // Codex records it, else the agent's folder.
@@ -1205,7 +1239,12 @@ export class HookServer {
       if (f.kind === 'hook') {
         if (!f.agentId) return;   // a user's own AGY session: not ours (the shim no-ops too)
         if (!this.hookTokenMatches(f.agentId, f.token)) return;
-        void this.handle(this.stampArrival(agyHookPayload(f.event, f.agentId, f.body as Record<string, unknown> | null), 'pipe-oneway'));
+        const p = this.stampArrival(agyHookPayload(f.event, f.agentId, f.body as Record<string, unknown> | null), 'pipe-oneway');
+        // LAG-NAMED-STALLS-RESIDUAL-108: a hook that will classify (the PostToolUse of a provisional
+        // hold) has its files read first; every other frame is handled at once, as before.
+        const probe = this.heavyProbeOf(p);
+        if (!probe) { void this.handle(p); return; }
+        void HookServer.heavyReadAhead(probe).then((files) => { HookServer.withHeavyFiles(files, () => this.handle(p)); }).catch(() => { /* a dropped frame, as a throw in handle was */ });
         return;
       }
       const owner = this.hive.agyStatuslineOwnerToken() ?? null;
@@ -1222,8 +1261,9 @@ export class HookServer {
 
   /** Stamp the arrival order and transport before handle() (never trusted from the body),
    *  and count it for the per-minute transport log. */
-  private stampArrival(p: HookPayload, transport: HookTransport): HookPayload {
+  private stampArrival(p: HookPayload, transport: HookTransport, arrivedMs: number = Date.now()): HookPayload {
     p.transport = transport;
+    p.arrived_ms = arrivedMs;
     const agentId = typeof p.agent_id === 'string' && p.agent_id ? p.agent_id : null;
     if (!agentId) { delete p.seq; return p; }
     const seq = (this.seqByAgent.get(agentId) ?? 0) + 1;
@@ -1322,7 +1362,7 @@ export class HookServer {
       const c = classifyAgyStatusLine({
         payload: p.agy_status,
         accountScope: agyAccountScope(),
-        receivedAt: Date.now(),
+        receivedAt: this.agyReceiptNow(),
         readAt: p.read_at
       });
       if (!c.ok) {
@@ -1680,7 +1720,8 @@ export class HookServer {
    * (`mail-surface-late`). Otherwise:
    *  - latency-evidence providers (AGY and any channel without a readable record): confirmed;
    *  - evidence providers: only the N1 fallback ids are confirmed here (`latency-fallback`, with
-   *    `mail-evidence-missing` and the UI notice); the rest wait for the transcript / rollout.
+   *    `mail-evidence-missing` and the UI notice), and only over the pipe; the rest, and every
+   *    id over http/mcp (MAIL-POSITIVE-RECEIPT), wait for the transcript / rollout.
    */
   settleMailClaims(claims: MailClaim[], receivedAt: number, flushedAt: number | null): void {
     const mail = this.hive.mail;
@@ -1700,8 +1741,19 @@ export class HookServer {
       }
       if (!mail) continue;
       try {
-        if (c.evidence === 'latency') {
+        if (c.evidence === 'latency' && !mailLatencyAloneConfirms(c.transport)) {
+          // No provider without a readable record posts over http/mcp today (the http hook URL
+          // goes into Claude's settings only, the mcp endpoint into Codex's), but both endpoints
+          // are keyed by agent id, not provider. One that did would have nothing but latency to
+          // confirm with, and latency proves nothing there: never confirm, say so, re-surface.
+          mail.noteEvidenceMissing(c.agentId, c.ids, c.epoch, c.evidence, false);
+        } else if (c.evidence === 'latency') {
           mail.confirmSurfaced(c.agentId, c.ids, c.epoch, 'latency');
+        } else if (c.fallbackIds.length && !mailLatencyAloneConfirms(c.transport)) {
+          // MAIL-POSITIVE-RECEIPT: over http/mcp only the agent's own record confirms. These ids
+          // stay `surfacing`: evidence found before the turn ends confirms them, otherwise the
+          // close re-surfaces them with the marker (a marked duplicate at worst, never a loss).
+          mail.noteEvidenceMissing(c.agentId, c.fallbackIds, c.epoch, c.evidence, false);
         } else if (c.fallbackIds.length) {
           const done = mail.confirmSurfaced(c.agentId, c.fallbackIds, c.epoch, 'latency-fallback');
           if (done.length) mail.noteEvidenceMissing(c.agentId, done, c.epoch, c.evidence);
@@ -1842,7 +1894,11 @@ export class HookServer {
       return { body: typeof got.msg.body === 'string' ? got.msg.body : JSON.stringify(got.msg.body ?? '') ?? '', path: got.path };
     }
     let got: ReturnType<HiveManager['mailBody']>;
-    try { got = read.call(this.hive, agentId, id); } catch { return null; }
+    const pre = this.prefetchedBodies?.agentId === agentId ? this.prefetchedBodies.bodies.get(id) : undefined;
+    // Only a body that was read whole is taken from the read-ahead: every failure is decided by the
+    // synchronous read below, as it always was.
+    if (pre?.ok) got = pre;
+    else { try { got = read.call(this.hive, agentId, id); } catch { return null; } }
     if (!got.ok) {
       // God db52b8: set aside by an explicit archive: never missing, never counted, not remembered.
       if (got.reason === 'transient' || got.reason === 'set-aside') return null;
@@ -2049,10 +2105,9 @@ export class HookServer {
     if (!list?.length || !mail) return [];
     const confirmed: string[] = [];
     try {
-      const doc = mail.ledger(agentId);
       for (const w of list) {
         for (const id of [...w.ids]) {
-          const e = doc.entries[id];
+          const e = mail.entry(agentId, id);
           if (!e || e.state !== 'surfacing' || e.epoch !== w.epoch) w.ids.delete(id);
         }
         if (!w.ids.size) continue;
@@ -2095,7 +2150,7 @@ export class HookServer {
   setHeavyAutoApproves(fn: (agentId: string) => boolean): void { this.heavyAutoApproves = fn; }
   /** Set by handleHook for an allowed heavy PreToolUse; handleWithClaimContext makes the job and
    *  puts the rewritten command in the reply (making the job needs an await). */
-  private heavyWrap: { agentId: string; toolInput: unknown; transport: HookTransport | undefined; cmd: boolean; callId: string } | null = null;
+  private heavyWrap: { agentId: string; toolInput: unknown; transport: HookTransport | undefined; arrivedMs: number | null; cmd: boolean; callId: string } | null = null;
 
   /** The id that pairs a heavy call's PreToolUse with its PostToolUse: the provider's tool-use
    *  id when it sends one, else the command itself, without the join line the Pre reply put
@@ -2127,6 +2182,9 @@ export class HookServer {
     const folder = cd ? (abs(cd) ? drive(cd) : join(cwd!, cd)) : cwd;
     const base = repo ? (abs(repo) ? drive(repo) : join(folder!, repo)) : folder!;
     const root = join(drive(base), 'test');
+    // LAG-NAMED-STALLS-RESIDUAL-108: listed ahead for the classification being made (heavyRead).
+    const ahead = HookServer.heavyFiles?.list(root);
+    if (ahead !== undefined) return ahead && [...ahead];
     const out: string[] = [];
     const walk = (dir: string, rel: string, depth: number): void => {
       let entries: Dirent[];
@@ -2141,6 +2199,84 @@ export class HookServer {
     return out;
   }
 
+  /** LAG-NAMED-STALLS-RESIDUAL-108: the files read ahead for the classification being made. Set
+   *  only around one synchronous run of the classifier (nothing else can run between the set and
+   *  the clear), so heavyScriptCtx and listTestFiles answer from it whatever folder they are for.
+   *  Null everywhere else: a direct caller of the context reads the disk itself, as before. */
+  private static heavyFiles: HeavyFileCache | null = null;
+
+  /** The most runs made to learn what a classification reads. Each run that is not the last
+   *  finds a file the one before could not (a script named in a script), and the classifier
+   *  follows scripts only a few deep; past this, what is still not held is read as before. */
+  private static readonly HEAVY_READ_RUNS = 16;
+
+  /** What the reader answers for a file read ahead, in scriptReaderFor's form. */
+  private static heavyFileAnswer(f: HeavyFile): { size: number; text: () => string; dir?: boolean } {
+    if (f.dir) return { size: 0, text: () => '', dir: true };
+    // A file with no text (over the size limit, or the read failed): readScript takes the throw as unreadable.
+    return { size: f.size, text: () => { if (f.text === null) throw new Error('not read'); return f.text; } };
+  }
+
+  /** Run `probe` (a classification, nothing else: it is run more than once) until it asks for no
+   *  file that is not read yet, reading what it asks for off the main thread. */
+  private static async heavyReadAhead(probe: () => unknown): Promise<HeavyFileCache> {
+    const files = new HeavyFileCache(HEAVY_SCRIPT_MAX_BYTES);
+    for (let run = 0; run < HookServer.HEAVY_READ_RUNS; run++) {
+      files.noting = true;
+      HookServer.heavyFiles = files;
+      try { probe(); } catch { /* the run that counts reports it */ } finally { HookServer.heavyFiles = null; files.noting = false; }
+      if (!(await files.fill())) break;
+    }
+    return files;
+  }
+
+  /** Run `run` with what was read ahead in place. */
+  private static withHeavyFiles<T>(files: HeavyFileCache | null, run: () => T): T {
+    HookServer.heavyFiles = files;
+    try { return run(); } finally { HookServer.heavyFiles = null; }
+  }
+
+  /**
+   * LAG-NAMED-STALLS-RESIDUAL-108: `run` (a classification through heavyScriptCtx, with no other
+   * effect: it is run more than once) with the files it reads read off the main thread first. The
+   * answer is the one the synchronous context gives for the same files.
+   */
+  static async heavyRead<T>(run: () => T): Promise<T> {
+    return HookServer.withHeavyFiles(await HookServer.heavyReadAhead(run), run);
+  }
+
+  /** HEAVY-LOCK-CODEX-APPLYPATCH-AS-BASH: a Codex PreToolUse for an apply_patch: an edit, which the
+   *  heavy lock neither classifies nor holds. The mark is set from the rollout by the MCP hook;
+   *  one that arrives over any other transport is ignored. */
+  private static isPatchHook(p: HookPayload): boolean {
+    return p.hook_patch === true && p.transport === 'mcp' && p.hook_event_name === 'PreToolUse';
+  }
+
+  /** The classification handle() will make for this hook (the PreToolUse of a call, its rollout
+   *  hints when a degraded Codex hook carries no input, the PostToolUse of a provisional hold), or
+   *  null when it will make none. */
+  private heavyProbeOf(p: HookPayload): (() => void) | null {
+    const lock = this.heavyLock;
+    const agentId = p.agent_id;
+    if (!lock || !agentId) return null;
+    if (HookServer.isPatchHook(p)) return null;
+    if (p.hook_event_name === 'PreToolUse') {
+      return () => {
+        const ctx = HookServer.heavyCtxOf(p);
+        const own = p.hook_tool_input;
+        try { classifyHeavy(own ? 'Bash' : p.tool_name, own ?? p.tool_input, ctx); } catch { /* the hints are still read */ }
+        if (own || p.payload_degraded !== true || commandFromToolInput(p.tool_input) !== null) return;
+        for (const c of Array.isArray(p.codex_commands) ? p.codex_commands : []) {
+          if (typeof c === 'string') { try { classifyCommand(c, 0, ctx); } catch { /* the next hint */ } }
+        }
+      };
+    }
+    if ((p.hook_event_name === 'PostToolUse' || p.hook_event_name === 'PostToolUseFailure') && lock.settles(agentId, HookServer.heavyCallId(p))) {
+      return () => { classifyHeavy(p.tool_name, p.tool_input, HookServer.heavyCtxOf(p)); };
+    }
+    return null;
+  }
+
   static heavyScriptCtx(cwd: unknown): ClassifyCtx {
     // HEAVY-LOCK-FALSE-POSITIVE: the env places Git Bash's /tmp (TEMP) for the reader too.
     const env = HookServer.heavyEnv();
@@ -2149,6 +2285,9 @@ export class HookServer {
       testFiles: (cd, repo) => HookServer.listTestFiles(folder, cd, repo),
       ...scriptReaderFor(typeof cwd === 'string' ? cwd : null, (abs) => {
         const path = abs.replace(/^\/([A-Za-z])\//, (_m, d: string) => `${d.toUpperCase()}:/`);
+        // LAG-NAMED-STALLS-RESIDUAL-108: read ahead for the classification being made (heavyRead).
+        const ahead = HookServer.heavyFiles?.file(path);
+        if (ahead !== undefined) return ahead && HookServer.heavyFileAnswer(ahead);
         try {
           const st = statSync(path);
           if (st.isFile()) return { size: st.size, text: () => readFileSync(path, 'utf8') };
@@ -2300,11 +2439,71 @@ export class HookServer {
       try { claimWorkingSet = await this.claimWorkingSet?.(p.agent_id, p.source) ?? null; } catch { claimWorkingSet = null; }
       this.preparedClaimWorkingSets.set(p.agent_id, claimWorkingSet);
     }
-    const out = this.handle(p);
+    // LAG-NAMED-STALLS-RESIDUAL-108: the agent's mail ledger is loaded (a corrupt one rebuilt) off
+    // the main thread before the hook asks it anything.
+    if (p.agent_id && typeof this.hive.mail?.warm === 'function') { try { await this.hive.mail.warm([p.agent_id]); } catch { /* the hook loads it */ } }
+    let bodies: HookServer['prefetchedBodies'] = null;
+    if (!fromSubagent) { try { bodies = await this.prefetchMailBodies(p); } catch { bodies = null; } }
+    // LAG-NAMED-STALLS-RESIDUAL-108: the files the heavy-lock classifier will ask about.
+    const probe = this.heavyProbeOf(p);
+    const files = probe ? await HookServer.heavyReadAhead(probe) : null;
+    let out: unknown;
+    // Only for this one synchronous handle: nothing else can run between the set and the clear.
+    this.prefetchedBodies = bodies;
+    try { out = HookServer.withHeavyFiles(files, () => this.handle(p)); } finally { this.prefetchedBodies = null; }
     const wrap = this.heavyWrap;
     this.heavyWrap = null;
     if (!wrap || !this.heavyJobs) return out;
     return this.withHeavyJob(out, wrap);
+  }
+
+  /** The hook events whose answer can carry mail bodies (surfaceMail, the Stop reason, reinjectMail). */
+  private static readonly MAIL_BODY_EVENTS: ReadonlySet<string> = new Set(['UserPromptSubmit', 'PreInvocation', 'PostToolUse', 'Stop', 'SessionStart']);
+
+  /** LAG-SYNC-IO-107: the mail bodies read ahead for the hook being handled (readMailBody). */
+  private prefetchedBodies: { agentId: string; bodies: Map<string, ReturnType<HiveManager['mailBody']>> } | null = null;
+
+  /**
+   * LAG-SYNC-IO-107: read, off the main thread, the mail bodies this hook may put in its
+   * <hive-mail> block: the agent's pending mail (at most 50, as mailItems), or on a compact
+   * SessionStart what the open epoch surfaced (reinjectMail). readMailBody then takes a body from
+   * here and reads only what is not here itself, so what a hook shows, logs and records is
+   * decided by the same code on the same answer.
+   *
+   * The ledger is the generation check: every delivery, redelivery and close replaces the ledger
+   * object. If it changed while the files were being read, they are read again; after three
+   * overtaken reads nothing is read ahead and the hook reads synchronously, as before. A ledger
+   * not loaded yet is left to the hook itself.
+   */
+  private async prefetchMailBodies(p: HookPayload): Promise<HookServer['prefetchedBodies']> {
+    const agentId = p.agent_id;
+    const event = p.hook_event_name;
+    const mail = this.hive.mail;
+    if (!agentId || !mail || typeof mail.loadedDoc !== 'function' || typeof this.hive.mailBodyAsync !== 'function') return null;
+    if (p.transport === 'pipe-oneway' || !event || !HookServer.MAIL_BODY_EVENTS.has(event)) return null;
+    if (event === 'SessionStart' && p.source !== 'compact') return null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const doc = mail.loadedDoc(agentId);
+      if (!doc) return null;
+      const t = this.turns.get(agentId);
+      let ids: string[];
+      if (event === 'SessionStart') {
+        if (!t?.open) return null;
+        ids = Object.values(doc.entries).filter((e) => e.epoch === t.epoch && (e.state === 'surfaced' || e.state === 'surfacing')).map((e) => e.id);
+      } else {
+        // A turn start may open a new epoch, whose `injected` is empty: read all of them then.
+        const midTurn = event === 'PostToolUse' || event === 'Stop';
+        const skip = this.mailUnreadable.get(agentId);
+        ids = mail.pendingIn(doc).map((e) => e.id).filter((id) => !(midTurn && t?.injected.has(id)) && !skip?.has(id)).slice(0, 50);
+      }
+      if (!ids.length) return null;
+      const bodies = new Map<string, ReturnType<HiveManager['mailBody']>>();
+      await Promise.all(ids.map(async (id) => {
+        try { bodies.set(id, await this.hive.mailBodyAsync(agentId, id)); } catch { /* read by the hook itself */ }
+      }));
+      if (mail.loadedDoc(agentId) === doc) return { agentId, bodies };
+    }
+    return null;
   }
 
   /**
@@ -2314,11 +2513,11 @@ export class HookServer {
    * permissionDecision 'allow' (its parser drops it otherwise; this hook already allowed the call); the
    * AGY shim turns it into AGY's own `overwrite`. A failure leaves the call as it was.
    */
-  private async withHeavyJob(out: unknown, wrap: { agentId: string; toolInput: unknown; transport: HookTransport | undefined; cmd: boolean; callId: string }): Promise<unknown> {
+  private async withHeavyJob(out: unknown, wrap: { agentId: string; toolInput: unknown; transport: HookTransport | undefined; arrivedMs: number | null; cmd: boolean; callId: string }): Promise<unknown> {
     const o = (out && typeof out === 'object' ? out : {}) as { hookSpecificOutput?: Record<string, unknown> };
     if (o.hookSpecificOutput?.permissionDecision === 'deny') return out;
     let updatedInput: Record<string, unknown> | null = null;
-    try { updatedInput = await this.heavyJobs!.begin(wrap.agentId, wrap.toolInput, wrap.cmd, wrap.callId); } catch { updatedInput = null; }
+    try { updatedInput = await this.heavyJobs!.begin(wrap.agentId, wrap.toolInput, wrap.cmd, wrap.callId, wrap.transport, wrap.arrivedMs); } catch { updatedInput = null; }
     if (!updatedInput) return out;
     return { ...o, hookSpecificOutput: { ...(o.hookSpecificOutput ?? {}), hookEventName: 'PreToolUse', ...(wrap.transport === 'mcp' ? { permissionDecision: 'allow' } : {}), updatedInput } };
   }
@@ -2633,7 +2832,7 @@ export class HookServer {
     // machine's heavy-job slots, or is DENIED naming the holders. Every provider reaches this deny
     // (Claude http, Codex mcp, the AGY shim's deny translation). A subagent's call counts as its
     // agent's. Settings "Heavy jobs at once" = Off makes this do nothing.
-    if (event === 'PreToolUse' && agentId && this.heavyLock) {
+    if (event === 'PreToolUse' && agentId && this.heavyLock && !HookServer.isPatchHook(p)) {
       // Jim N1: a DEGRADED Codex hook (rebuilt from the rollout tail) may carry no tool input:
       // it cannot be classified, so it is allowed and logged.
       const scripts = HookServer.heavyCtxOf(p);
@@ -2670,6 +2869,9 @@ export class HookServer {
         const unpaired = p.transport === 'mcp' || p.payload_degraded === true;
         const d = this.heavyLock.acquire(agentId, cls, command, callId, isBackground(p.tool_input) || unpaired);
         if (!d.allow) {
+          // HEAVY-RESERVATION-BIND-108: a denied call never runs, so it is no open call a test
+          // process could be counted against.
+          this.heavyLock.noteCallEnd(agentId, callId);
           this.emitControl(agentId, p.tool_name, d.reason);
           this.emit(agentId, event, p);
           return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: d.reason } };
@@ -2683,7 +2885,7 @@ export class HookServer {
       let provider: string = allows ? 'codex' : 'claude';
       try { provider = this.mailChannel(agentId).provider ?? provider; if (provider === 'antigravity') allows = true; } catch { /* unknown: Claude's http */ }
       if (this.heavyJobs && cls.heavy && (own || p.payload_degraded !== true)) {
-        if (!allows || this.heavyAutoApproves(agentId)) this.heavyWrap = { agentId, toolInput, transport: p.transport, cmd: own !== undefined && p.hook_cmd_shell === true, callId };
+        if (!allows || this.heavyAutoApproves(agentId)) this.heavyWrap = { agentId, toolInput, transport: p.transport, arrivedMs: typeof p.arrived_ms === 'number' ? p.arrived_ms : null, cmd: own !== undefined && p.hook_cmd_shell === true, callId };
         else this.heavyJobs.skipAskFirst(agentId, provider);
       }
     }

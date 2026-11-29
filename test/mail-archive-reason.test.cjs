@@ -34,6 +34,7 @@ test.after(() => {
 });
 
 const { HiveManager, archivedForMail } = loadTs('src/main/hive.ts');
+const AJ = loadTs('src/main/atomicJson.ts');
 const { coordinatorPendingIds } = loadTs('src/main/mailReaders.ts');
 const { readSource, codeOnly } = require('./read-source.cjs');
 
@@ -48,7 +49,7 @@ async function floor(t) {
   const emitted = [];
   let emitOk = true;
   const hive = new HiveManager(() => home, (channel, payload) => { if (channel === 'hive:terminalHandoff') { if (!emitOk) return false; emitted.push(payload); } return true; });
-  t.after(() => { hive.dispose(); fs.rmSync(home, { recursive: true, force: true }); });
+  t.after(async () => { hive.dispose(); await hive.drainReads(); fs.rmSync(home, { recursive: true, force: true }); });
   await hive.ensureAgent({ id: 'god-1', name: 'Michael', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'jim-1', name: 'Jim', provider: 'claude', cwd: home });
   await hive.ensureAgent({ id: 'pam-1', name: 'Pam', provider: 'claude', cwd: home });
@@ -353,6 +354,10 @@ test('Jim M1: one archived agent fails mid-move: no marker, the report still lis
   writeMsg(dir('jim-1', 'inbox'), 'j0');
   patchReg((r) => { r.agents['pam-1'].archived = true; r.agents['jim-1'].archived = true; });
   hive.mail.dispose();
+  // REGISTRY-RENAME-EPERM-107: renameWithRetry tries the POSIX rename first, which never calls
+  // fs.renameSync; the injected rename fault below is for the plain-rename path, so turn POSIX off.
+  AJ.__setRenameAddonForTest(null);
+  t.after(() => AJ.__setRenameAddonForTest(undefined));
   const real = fs.renameSync;
   fs.renameSync = function (src, dst, ...rest) {
     if (String(src).endsWith(`${path.sep}p1.json`) && String(dst).includes('.undelivered')) { const e = new Error('EACCES: av lock'); e.code = 'EACCES'; throw e; }

@@ -19,6 +19,7 @@ import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'n
 import { join } from 'node:path';
 import { DERIVED_AGENT_ID, type KeyRegistry } from '../../shared/claims';
 import { canonicalJson, sha256Hex } from './canonical';
+import { fileWriteBehindOn, noteSyncWrite, overtakenText, writeBehindOn, writeFileBehind, writeInFlight } from '../writeBehind';
 
 export const KEY_REGISTRY_FILE = 'memory-keys.json';
 
@@ -52,16 +53,23 @@ export function registryPath(hiveRoot: string): string {
 
 /** The registry on disk, or the default when the file is missing. A corrupt file is an error
  *  (never silently replaced: it would fork every slot). Keys a KeyRegistryWriter holds unsaved are saved first,
- *  so a reader sees every acked key (STARTUP-FREEZE-104 A9). */
+ *  so a reader sees every acked key (STARTUP-FREEZE-104 A9). Without write-behind (bare classes and
+ *  tests), this flush is synchronous, so each read during a publish-failure streak advances its retry delay. */
 export function loadRegistry(hiveRoot: string): KeyRegistry {
-  flushRegistryWrites(hiveRoot);
-  return readRegistryFile(hiveRoot);
+  const held = heldKeys(hiveRoot);
+  if (!held) { flushRegistryWrites(hiveRoot); return readRegistryFile(hiveRoot); }
+  // LAG-SYNC-WRITES-107: a write-behind writer's acked keys are added in memory, not saved first.
+  const reg = readRegistryFile(hiveRoot);
+  for (const [k, e] of held.keys) reg.keys[k] = { ...e };
+  return reg;
 }
 
 function readRegistryFile(hiveRoot: string): KeyRegistry {
   const p = registryPath(hiveRoot);
-  if (!existsSync(p)) return structuredClone(DEFAULT_KEY_REGISTRY);
-  const raw = JSON.parse(readFileSync(p, 'utf8').replace(/^﻿/, '')) as KeyRegistry;
+  // LAG-SYNC-WRITES-107: a save that overtook a write still in flight is read from memory, not the disk.
+  const over = overtakenText(p);
+  if (over === null && !existsSync(p)) return structuredClone(DEFAULT_KEY_REGISTRY);
+  const raw = JSON.parse((over ?? readFileSync(p, 'utf8')).replace(/^﻿/, '')) as KeyRegistry;
   if (!raw || raw.v !== 1 || !Array.isArray(raw.namespaces) || typeof raw.keys !== 'object' || raw.keys === null) {
     throw new Error(`${KEY_REGISTRY_FILE} is not a v1 key registry`);
   }
@@ -84,27 +92,87 @@ function deepFreeze<T>(o: T): T {
 /** loadRegistry for READERS: one frozen object while the file is unchanged. A caller that edits the registry
  *  (checkKey before saveRegistry) uses loadRegistry, which returns its own copy. */
 export function loadRegistryShared(hiveRoot: string): KeyRegistry {
-  flushRegistryWrites(hiveRoot);
   const p = registryPath(hiveRoot);
+  const held = heldKeys(hiveRoot);
+  if (!held) flushRegistryWrites(hiveRoot);
+  if (overtakenText(p) !== null) { shared.delete(p); return deepFreeze(loadRegistry(hiveRoot)); }
   let st: { size: number; mtimeMs: number } | null = null;
   try { const s = statSync(p); st = { size: s.size, mtimeMs: s.mtimeMs }; } catch { st = null; }
   const hit = shared.get(p);
-  if (st && hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.reg;
-  const reg = deepFreeze(loadRegistry(hiveRoot));
-  if (st && Date.now() - st.mtimeMs >= RACY_MS) shared.set(p, { ...st, reg });
-  else shared.delete(p);
+  let base: KeyRegistry;
+  if (st && hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) base = hit.reg;
+  else {
+    base = deepFreeze(readRegistryFile(hiveRoot));
+    if (st && Date.now() - st.mtimeMs >= RACY_MS) shared.set(p, { ...st, reg: base });
+    else shared.delete(p);
+  }
+  if (!held) return base;
+  // LAG-SYNC-WRITES-107: the file's registry plus the held keys, one frozen object per (file, held set).
+  const m = merged.get(p);
+  if (m && m.base === base && m.gen === held.gen) return m.reg;
+  const keys: KeyRegistry['keys'] = { ...base.keys };
+  for (const [k, e] of held.keys) keys[k] = { ...e };
+  const reg = deepFreeze({ ...base, keys });
+  merged.set(p, { base, gen: held.gen, reg });
   return reg;
 }
+const merged = new Map<string, { base: KeyRegistry; gen: number; reg: KeyRegistry }>();
 
 export function saveRegistry(hiveRoot: string, reg: KeyRegistry): void {
   const p = registryPath(hiveRoot);
   const tmp = `${p}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(reg, null, 2) + '\n', 'utf8');
+  const text = JSON.stringify(reg, null, 2) + '\n';
+  writeFileSync(tmp, text, 'utf8');
   renameSync(tmp, p);
+  noteSyncWrite(p, text);   // LAG-SYNC-WRITES-107: a write-behind save in flight gives way to this one
+}
+
+/**
+ * LAG-SYNC-FS-TAIL-108: `JSON.stringify(reg, null, 2) + '\n'` (saveRegistry's text) byte for byte, as pieces
+ * of about `size` chars. The write-behind save writes them one per turn, so a registry of several MB never
+ * holds the main thread for one whole stringify. The registry is taken as it is NOW: the key list and every
+ * other top-level value are read before this returns, so a key added to `reg` while the pieces are being
+ * written is not in this text (it goes out with the next save), and the text is never torn. An entry is
+ * never changed in place (commit puts the object checkKey made).
+ */
+export function registryTextChunks(reg: KeyRegistry, size = 64 * 1024): Iterable<string> {
+  const keys = reg.keys as unknown;
+  if (!keys || typeof keys !== 'object' || Array.isArray(keys) || typeof (keys as { toJSON?: unknown }).toJSON === 'function' || typeof (reg as { toJSON?: unknown }).toJSON === 'function') {
+    return [JSON.stringify(reg, null, 2) + '\n'];
+  }
+  const entries = Object.entries(keys as Record<string, unknown>);
+  const parts: Array<string | null> = [];   // null: the keys go here
+  let first = true;
+  for (const name of Object.keys(reg)) {
+    const open = `${first ? '{\n  ' : ',\n  '}${JSON.stringify(name)}: `;
+    if (name === 'keys') { parts.push(open, null); first = false; continue; }
+    const s = JSON.stringify((reg as unknown as Record<string, unknown>)[name], null, 2) as string | undefined;
+    if (s === undefined) continue;
+    parts.push(open + s.replace(/\n/g, '\n  '));
+    first = false;
+  }
+  return (function* (): Generator<string, void, undefined> {
+    let buf = '';
+    for (const part of parts) {
+      if (part !== null) { buf += part; continue; }
+      let firstEntry = true;
+      for (const [k, e] of entries) {
+        const s = JSON.stringify(e, null, 2) as string | undefined;
+        if (s === undefined) continue;
+        buf += `${firstEntry ? '{\n    ' : ',\n    '}${JSON.stringify(k)}: ${s.replace(/\n/g, '\n    ')}`;
+        firstEntry = false;
+        if (buf.length >= size) { yield buf; buf = ''; }
+      }
+      buf += firstEntry ? '{}' : '\n  }';
+    }
+    yield `${buf}${first ? '{}' : '\n}'}\n`;
+  })();
 }
 
 /** STARTUP-FREEZE-104 A9 (Jim's 10x gate of 5b4db994): how long added keys wait to be saved together. */
 export const REGISTRY_SAVE_MS = 1_000;
+/** A failed registry publish is retried, but never at a sustained one-second rate. */
+export const REGISTRY_SAVE_RETRY_MAX_MS = 60_000;
 
 /** Unsaved keys per registry path: a reader of the registry (loadRegistry, loadRegistryShared, the raw text read)
  *  saves them first. */
@@ -116,6 +184,27 @@ export function flushRegistryWrites(hiveRoot: string): void {
 }
 
 type KeyEntry = KeyRegistry['keys'][string];
+
+/** LAG-SYNC-WRITES-107: the acked keys a write-behind KeyRegistryWriter has not saved yet, per registry path.
+ *  A reader adds them to what it read instead of forcing the save. `gen` changes whenever the set does. */
+interface HeldKeys { keys: Map<string, KeyEntry>; gen: number }
+const heldByPath = new Map<string, HeldKeys>();
+let heldSeq = 0;
+function heldKeys(hiveRoot: string): HeldKeys | null {
+  const h = heldByPath.get(registryPath(hiveRoot));
+  return h && h.keys.size ? h : null;
+}
+
+/** The registry file's text for a reader that only compares it (get's deps signature): acked keys still held
+ *  by a write-behind writer show as a changed text; any other unsaved keys are saved first. Null: no file. */
+export function registryText(hiveRoot: string): string | null {
+  const p = registryPath(hiveRoot);
+  const held = heldKeys(hiveRoot);
+  if (!held) flushRegistryWrites(hiveRoot);
+  let text: string | null = overtakenText(p);
+  if (text === null) { try { text = readFileSync(p, 'utf8'); } catch { text = null; } }
+  return held ? `${text ?? ''}\n#held:${held.gen}` : text;
+}
 type FileStamp = { size: number; mtimeMs: number } | 'missing';
 
 /**
@@ -128,9 +217,9 @@ type FileStamp = { size: number; mtimeMs: number } | 'missing';
  * with the same atomic tmp + rename. Any registry reader, and the store's close(), saves them first.
  *
  * Unchanged: the check (checkKey on the file's keys plus the acked unsaved ones), a key enters only when its
- * claim is acked, one claims-key-added row per add, and a failed save drops the unsaved keys (the next claim
- * that uses one adds it again), as a failed save did before. A file changed by another writer is re-read and
- * the unsaved keys are put back on top before the save.
+ * claim is acked, one claims-key-added row per add, and a failed save keeps its unsaved keys held until a
+ * later save lands. A file changed by another writer is re-read and the unsaved keys are put back on top
+ * before the save.
  * New: a key acked less than REGISTRY_SAVE_MS before a crash is not on disk; the next claim with it adds it again.
  */
 export class KeyRegistryWriter {
@@ -140,10 +229,20 @@ export class KeyRegistryWriter {
   private unsaved = new Map<string, KeyEntry>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly path: string;
+  /** LAG-SYNC-WRITES-107: what readers add while the keys are unsaved (write-behind), and the write in flight. */
+  private readonly held: HeldKeys = { keys: this.unsaved, gen: 0 };
+  private writing = false;
+  /** The next delay after a failed publish, reset by the next successful publish. */
+  private retryDelayMs: number;
+  /** A publish failure is reported once, until a publish succeeds. */
+  private failureReported = false;
+  /** The file's stamp at the last working() call. */
+  private seen: FileStamp | null = null;
 
   constructor(private readonly hiveRoot: string, private readonly onSaveFailed: (keys: string[], error: unknown) => void,
     private readonly saveMs = REGISTRY_SAVE_MS) {
     this.path = registryPath(hiveRoot);
+    this.retryDelayMs = saveMs;
   }
 
   private statFile(): FileStamp | null {
@@ -160,6 +259,7 @@ export class KeyRegistryWriter {
   /** The file's registry plus the acked unsaved keys. Throws when the file is unreadable (as loadRegistry). */
   private working(): KeyRegistry {
     const now = this.statFile();
+    this.seen = now;
     if (this.reg && KeyRegistryWriter.same(this.stamp, now)) return this.reg;
     this.reg = null;
     const reg = readRegistryFile(this.hiveRoot);
@@ -185,28 +285,90 @@ export class KeyRegistryWriter {
     this.unsaved.set(key, entry);
     if (this.reg) this.reg.keys[key] = entry;
     pendingWrites.set(this.path, () => this.flush());
-    if (this.timer) return;
-    this.timer = setTimeout(() => { this.timer = null; this.flush(); }, this.saveMs);
+    if (writeBehindOn()) heldByPath.set(this.path, this.held);
+    this.heldChanged();
+    this.arm();
+  }
+
+  private arm(delay = this.saveMs): void {
+    if (this.timer || this.unsaved.size === 0) return;
+    this.timer = setTimeout(() => { this.timer = null; if (fileWriteBehindOn()) this.flushBehind(); else this.flush(); }, delay);
     this.timer.unref?.();
+  }
+
+  private heldChanged(): void {
+    this.held.gen = ++heldSeq;
+    if (this.unsaved.size === 0 && heldByPath.get(this.path) === this.held) heldByPath.delete(this.path);
+  }
+
+  /** Drop the keys of `snap` that are still the entries it saw (a key committed again meanwhile stays). */
+  private saved(snap: Map<string, KeyEntry>): void {
+    for (const [k, e] of snap) if (this.unsaved.get(k) === e) this.unsaved.delete(k);
+    this.publishSucceeded();
+    this.heldChanged();
+  }
+
+  private publishSucceeded(): void {
+    this.retryDelayMs = this.saveMs;
+    this.failureReported = false;
+  }
+
+  /**
+   * LAG-SYNC-WRITES-107: the timer's save, off the main thread (tmp + rename, as flush). The keys stay held
+   * until the rename has landed, so readers add them meanwhile. A flush() during the write wins (the write
+   * gives way); another writer's change to the file withdraws it and the next timer saves on top of that.
+   * LAG-SYNC-FS-TAIL-108: the text is made and written in pieces (registryTextChunks), one per turn. It is
+   * the registry as it is when the save starts; a key acked during the write stays unsaved and re-arms.
+   */
+  private flushBehind(): void {
+    if (this.unsaved.size === 0) { pendingWrites.delete(this.path); return; }
+    if (this.writing) return;   // the write in flight re-arms when it ends
+    if (writeInFlight(this.path)) { this.flush(); return; }
+    const snap = new Map(this.unsaved);
+    let text: Iterable<string>;
+    try { text = registryTextChunks(this.working()); }
+    catch (e) { this.saveFailed(snap, e); return; }
+    const before = this.seen;
+    const done = (failure: { error: unknown } | null, published: boolean): void => {
+      this.writing = false;
+      if (failure) this.saveFailed(snap, failure.error);
+      else if (published) { this.saved(snap); this.stamp = this.statFile(); }
+      if (this.unsaved.size === 0) pendingWrites.delete(this.path);
+      this.arm();
+    };
+    this.writing = true;
+    writeFileBehind(this.path, text, () => before === null || KeyRegistryWriter.same(before, this.statFile()))
+      .then((r) => done(null, r === 'published'), (error) => done({ error }, false));
+  }
+
+  /** A publish failure is transient: keep every acked key held and retry it, never make it new again. */
+  private saveFailed(snap: Map<string, KeyEntry>, e: unknown): void {
+    this.reg = null;
+    this.stamp = null;
+    if (!this.failureReported) {
+      this.failureReported = true;
+      this.onSaveFailed([...snap.keys()], e);
+    }
+    const max = Math.max(this.saveMs, REGISTRY_SAVE_RETRY_MAX_MS);
+    this.retryDelayMs = Math.min(this.retryDelayMs * 2, max);
+    this.arm(this.retryDelayMs);
   }
 
   /** Save the acked unsaved keys now (atomic tmp + rename). */
   flush(): void {
     if (this.timer) { clearTimeout(this.timer); this.timer = null; }
-    pendingWrites.delete(this.path);
-    if (this.unsaved.size === 0) return;
-    const keys = [...this.unsaved.keys()];
+    if (this.unsaved.size === 0) { pendingWrites.delete(this.path); return; }
     try {
       saveRegistry(this.hiveRoot, this.working());
       this.stamp = this.statFile();
     } catch (e) {
-      this.reg = null;
-      this.stamp = null;
-      this.unsaved.clear();
-      this.onSaveFailed(keys, e);
+      this.saveFailed(new Map(this.unsaved), e);
       return;
     }
+    this.publishSucceeded();
     this.unsaved.clear();
+    this.heldChanged();
+    pendingWrites.delete(this.path);
   }
 }
 

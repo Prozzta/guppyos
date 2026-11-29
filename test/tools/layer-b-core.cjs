@@ -71,7 +71,7 @@
  *      - git: the shared .git (worktree metadata + the seam cherry-picks as dangling commits);
  *      - the 1.1.74 worktree %TEMP%\md-layerb-v1174 (source + a node_modules COPY): removed at the
  *        end, node_modules first, then git worktree remove WITHOUT --force (--keep-v1174 keeps it);
- *      - isolation.rigEnv: the jail dirs and the shared node-only dir %TEMP%\md-rig-node-<ver>;
+ *      - isolation.rigEnv: the jail dirs and the shared node-only dir %TEMP%\md-rig-node-<ver>-<exe>[-<id>];
  *      - the app and the CLIs themselves: the sandbox (jail, devroot) only. The sandbox base is
  *        C:Dunder_workandy-scratchlb-jailmd-layerb-<stamp> (real step 1: codex refuses its
  *        helper binaries under %TEMP%), removed at the end and verified gone.
@@ -112,6 +112,7 @@
  * Release check (not part of this run): node scripts/verify-packaged-no-seams.cjs <shipped app.asar>
  */
 const { spawn, spawnSync } = require('node:child_process');
+const { nodeEnv } = require('./node-env.cjs');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
@@ -1716,7 +1717,7 @@ function codexProbeVerdict(res, liveKeys) {
  *
  * Explicit exceptions (JAIL_LINK_EXCEPTIONS): none for reparse points. Hard links to FILES (nlink > 1)
  * are allowed and listed in the evidence. The one this run makes is isolation.jailedNodeDir's
- * %TEMP%\md-rig-node-<ver>\node.exe, a hard link to this node.exe, which lives OUTSIDE the jail (the
+ * %TEMP%\md-rig-node-<ver>-node\node.exe, a hard link to this node.exe, which lives OUTSIDE the jail (the
  * rig keeps it out of the sandbox on purpose), so the sweep never meets it.
  */
 const JAIL_LINK_EXCEPTIONS = Object.freeze({ reparsePointsOutside: [], hardLinkedFiles: 'allowed, listed in the evidence (md-rig-node node.exe is outside the jail)' });
@@ -3176,7 +3177,7 @@ process.stdout.write('LBPROBE' + JSON.stringify(out));`);
     }
     const mailStateHash = hashDir(path.join(s.hive, 'state', 'mail'));
     // 1.1.74 runs the STUB TUIs: its only job here is to read the hive (zero tokens).
-    const node = path.join(this.env.RIG_NODE_DIR, path.basename(process.execPath));
+    const node = path.join(this.env.RIG_NODE_DIR, isolation.nodeExeName());   // RIG-ELECTRON-LEG-NOT-ISOLATED-108
     const reg = readJsonStrict(path.join(s.hive, 'registry.json'));
     const stubCommands = {};
     for (const a of this.spec) {
@@ -3579,7 +3580,7 @@ process.stdout.write('LBPROBE' + JSON.stringify(out));`);
   /** god R1 (Jim's real-mode sweep): ZERO-TOKEN, before the first launch. The PRODUCT's own
    *  resolution for lb-codex's spawn (codex-resolve-probe.cjs: commandPath('codex') over the
    *  commandResolver, readCodexVersion, codexSupportsNoDaemon) in a hidden child whose env is
-   *  this.env, the app's env exactly, and whose cwd is the app's (where.exe searches the cwd first).
+   *  this.env, the app's env exactly, and whose cwd is the app's (a relative PATH entry is searched against it).
    *  Refuses the run unless it yields the CLI dir's codex.cmd, CODEX_EXPECTED_VERSION and true.
    *  The dry run's PATH has no codex: N/A there. */
   proveCodexResolution() {
@@ -3588,7 +3589,7 @@ process.stdout.write('LBPROBE' + JSON.stringify(out));`);
       this.check(true, 'real-mode Codex resolution preflight (product resolver + readCodexVersion + codexSupportsNoDaemon): N/A in the dry run (no codex on its PATH)', '');
       return null;
     }
-    const r = spawnSync(process.execPath, [CODEX_RESOLVE_PROBE], { cwd: this.s.base, env: this.env, encoding: 'utf8', windowsHide: true, timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] });
+    const r = spawnSync(process.execPath, [CODEX_RESOLVE_PROBE], { cwd: this.s.base, env: nodeEnv(this.env), encoding: 'utf8', windowsHide: true, timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] });
     let res = null;
     try { res = JSON.parse(String(r.stdout || '').trim().split(/\r?\n/).pop()); } catch { res = { error: `exit ${r.status}: ${String(r.stderr || r.stdout || '').slice(0, 300)}` }; }
     const expectedDir = this.cliPaths && this.cliPaths.codex ? path.dirname(this.cliPaths.codex) : null;

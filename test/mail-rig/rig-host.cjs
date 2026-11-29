@@ -29,6 +29,9 @@
  * sandbox (the pipe name hashes that root, so it is not the live floor's), OPENAI/ANTHROPIC base URLs
  * point at the rig's own fake LLM. No window of any kind is created: this process loads no Electron.
  */
+// F3-RIGHOST: the first statement, on STDERR only (the driver's ready parser scans stdout): an empty host log then means this
+// line was never written, i.e. the process died before JS; with it, the log names how far the host got.
+process.stderr.write(`__RIG_BOOT__ pid=${process.pid} node=${process.version} electron=${process.versions.electron || 'no'}\n`);
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -138,7 +141,7 @@ async function buildFloor() {
   };
   const diags = [];
   const outcomes = [];
-  const rig = { clock, diags, outcomes, llm, bootSeen: new Set(), afterBoot: new Map(), echoSeen: new Map(), stall: new Map(), interfere: new Map(), humanDirty: new Set(), capacityHold: false, owedWait: {}, owedStopSetting: undefined, quietHoldMin: 0, holdArchives: false, settleDelay: new Map(), heldProviderStatus: new Map() };
+  const rig = { clock, diags, outcomes, llm, bootSeen: new Set(), afterBoot: new Map(), echoSeen: new Map(), stall: new Map(), interfere: new Map(), humanDirty: new Set(), humanAtStop: new Map(), capacityHold: false, owedWait: {}, owedStopSetting: undefined, quietHoldMin: 0, holdArchives: false, settleDelay: new Map(), heldProviderStatus: new Map(), heldHook: new Map() };
 
   // index.ts:361 - the ONE hive; this sandbox's harness home is the "live" home of THIS instance,
   // so the per-provider global writers (AGY hooks.json, statusline) write into the jailed HOME.
@@ -168,6 +171,17 @@ async function buildFloor() {
   // of our own text then read as "the Enter was lost" (a second Enter).
   // null: the newest received echo fell out of the stub's window, so NO reading (fail closed).
   const screenDraft = (ptyId, c) => screenDraftOf(c.shown, c.draft, rig.echoSeen.get(ptyId) || 0);
+  // MAIL-RIG-G1-STALE-MIRROR-108 (c): a product screen reading first delivers every byte main has
+  // received (pty.ts sendToOwner: s.out?.flush()), so the screen covers the newest echo. The rig
+  // reads composer.json itself, not through sendToOwner, so it flushes the same batcher here: the
+  // echoes still buffered (up to the batch window) reach the echoSeen scan before the reading.
+  // Loud, not silent, if PtyManager's session map moves: a flush that quietly stopped would bring
+  // the stale screen back.
+  const flushPtyOut = (ptyId) => {
+    const sessions = ptyManager.sessions;
+    if (!(sessions instanceof Map)) throw new Error('mail-rig: PtyManager.sessions is not a Map; the screen-read flush (MAIL-RIG-G1-STALE-MIRROR-108) needs it');
+    sessions.get(ptyId)?.out?.flush();
+  };
   const count = (hay, needle) => { let n = 0; let i = hay.indexOf(needle); while (needle && i >= 0) { n++; i = hay.indexOf(needle, i + needle.length); } return n; };
   // The mirrors the renderer pushes into main (terminalPool / inputOrigin / the prompt mirror).
   const ownerPty = {
@@ -191,6 +205,7 @@ async function buildFloor() {
     godInputGeneration: (id) => ptyManager.godInputGeneration(id),
     godEnterAt: (id) => ptyManager.godEnterAt(id),
     lastHumanInputAt: (id) => ptyManager.lastHumanInputAt(id),
+    lastOutputAt: (id) => ptyManager.lastOutputAt(id),   // HELD-WAKE-ECHO-LAG-RELEASE: the real stamp
     hasOutput: (id) => ptyManager.hasOutput(id),
     inputState: (id) => (ptyManager.incarnation(id) === undefined ? undefined : { mouseTrackingMode: 'none', inputOriginAttached: true, selfTest: 'pass' }),
     promptState: (id) => {
@@ -206,6 +221,7 @@ async function buildFloor() {
   // WAKE-SCREEN-GUARD: the renderer's Codex screen reading (terminalPool readCodexScreen). The rig's
   // fake Codex is always past startup (its header would show its model); its composer is the stub's.
   const readCodexScreen = async (ptyId, expectedTail) => {
+    flushPtyOut(ptyId);
     const c = composerOf(ptyId);
     if (!c) return null;
     const draft = screenDraft(ptyId, c);
@@ -225,6 +241,7 @@ async function buildFloor() {
     };
   };
   const readScreen = async (ptyId, needle, expectedTail) => {
+    flushPtyOut(ptyId);
     const c = composerOf(ptyId);
     if (!c) return null;
     const draft = screenDraft(ptyId, c);
@@ -253,7 +270,7 @@ async function buildFloor() {
     },
     // The hooks' `at` is the simulated clock; the owner's hold time is real (index.ts: both Date.now).
     turnEndedSince: (agentId, since) => { const t = workerWake.livenessFacts(agentId).lastTurnEndAt; return t > 0 && t >= clock.at(since); },
-    onScreenGuard: (r) => { diags.push({ stage: 'screen-guard', agentId: r.agentId, why: r.phase + ':' + (r.ok ? 'ok' : 'NO') + ':' + r.reason + ':gen=' + r.observedGeneration + '/' + r.currentGeneration, at: clock.now() }); if (diags.length > 5000) diags.shift(); },
+    onScreenGuard: (r) => { diags.push({ stage: 'screen-guard', agentId: r.agentId, why: r.phase + ':' + (r.ok ? 'ok' : 'NO') + ':' + r.reason + ':gen=' + r.observedGeneration + '/' + r.currentGeneration, at: clock.now(), real: Date.now() }); if (diags.length > 5000) diags.shift(); },
     onOutcome: (r) => { outcomes.push({ agentId: r.agentId, requestId: r.requestId, cls: r.admissionClass, outcome: r.outcome, at: r.at }); if (outcomes.length > 500) outcomes.shift(); }
   }));
 
@@ -352,7 +369,7 @@ async function buildFloor() {
         if (!(holdMs > 0)) return new Map();
         try {
           const entries = hive.mail.ledger(agentId).entries;
-          const ledgers = { entries: (holder) => Object.values(hive.mail.ledger(holder).entries) };
+          const ledgers = wakeClass.indexWakeLedgers({ entries: (holder) => Object.values(hive.mail.ledger(holder).entries), working: (id) => wakeClass.workingCards(hive.tasks().tasks, id) });
           return wakeClass.quietHolds(ids.map((id) => entries[id]).filter((e) => !!e), hookServer.mailChannel(agentId).mode, holdMs, now,
             (e) => wakeClass.solicitedQuietMail(e, agentId, ledgers));
         } catch (e) {
@@ -392,6 +409,10 @@ async function buildFloor() {
       // thread), which is what makes a hook response late.
       const st = agentId ? rig.stall.get(agentId) : undefined;
       if (st && (!st.event || st.event === event)) { rig.stall.delete(agentId); const until = Date.now() + st.ms; while (Date.now() < until) { /* stalled main thread */ } }
+      // F11: the driver can hold main's RECEIPT of one named hook (a one-way AGY PostInvocation the
+      // shim has already sent) until it releases it: a late hook, with no timer.
+      const hh = agentId ? rig.heldHook.get(agentId) : undefined;
+      if (hh && hh.event === event) { hh.held.push([agentId, event, message, fullyIdle, turnId, source]); return; }
       inboxWake?.onHook(agentId, event, message, fullyIdle, turnId, source);
     },
     undefined,
@@ -416,6 +437,11 @@ async function buildFloor() {
   const owedStopContinue = new OwedStopContinue(Date.now());
   hookServer.setOwedStop({
     decide: (agentId, provider, segmentTools) => {
+      // rig.humanAtStop: a human key the driver armed lands here, on the real pty write path, so its age
+      // at the decision is ~0 however long the cue -> fake agent -> Stop hook path took. Under suite load
+      // that path can outlast OWED_STOP_HUMAN_QUIET_MS (MAIL-RIG-OWED-STOP-TIMEOUT-108).
+      const armed = rig.humanAtStop.get(agentId);
+      if (armed !== undefined) { rig.humanAtStop.delete(agentId); const p = ptyForAgent(agentId); if (p) ptyManager.write(p, armed, 'HUMAN'); }
       const now = Date.now();
       const d = owedStopContinue.decide(agentId, provider, rig.owedStopSetting, segmentTools, now,
         Object.values(hive.mail.ledger(agentId).entries), () => {
@@ -447,7 +473,7 @@ async function buildFloor() {
   // with the default (a tab / voice kill bounces); only the PTY's own exit passes 'pty-exit'.
   function teardownPty(ptyId, exitCode, archiveReason = 'explicit') {
     const agentId = ptyToAgent.get(ptyId);
-    diags.push({ stage: 'pty-exit', ptyId, agentId: agentId ?? null, exitCode: exitCode ?? null, at: clock.now() });
+    diags.push({ stage: 'pty-exit', ptyId, agentId: agentId ?? null, exitCode: exitCode ?? null, at: clock.now(), real: Date.now() });
     if (!agentId) return;
     ptyToAgent.delete(ptyId);
     ptyProvider.delete(ptyId);
@@ -694,6 +720,9 @@ async function main() {
     },
     sendNow: ({ id }) => rig.sendNow(id),
     workOrders: ({ id }) => (rig.workOrders.get(id) || []).map((w) => w.payload.id),
+    // A human key typed when this agent's next owed-Stop decision is made (see decide above).
+    humanTypeAtStop: ({ id, text }) => { rig.humanAtStop.set(id, text); return true; },
+    humanTypeAtStopClear: ({ id }) => rig.humanAtStop.delete(id),
     humanType: ({ id, text }) => { const p = ptyOf(id); const r = ptyManager.write(p, text, 'HUMAN'); if (/[^\r\x15\x03]/.test(text)) rig.humanDirty.add(p); return r; },
     // The `pty:kill` IPC (index.ts:3937): kill, then the shared teardown.
     killPty: ({ id }) => { const p = ptyOf(id); const r = ptyManager.kill(p); f.teardownPty(p); return r; },
@@ -706,6 +735,15 @@ async function main() {
     bootSeen: ({ id }) => { const p = f.ptyForAgent(id); return !!p && rig.bootSeen.has(p); },
     stallNextHook: ({ id, ms, event }) => { rig.stall.set(id, { ms, event }); return true; },
     holdProviderStatus: ({ id }) => { rig.heldProviderStatus.set(id, []); return true; },
+    holdHook: ({ id, event }) => { rig.heldHook.set(id, { event, held: [] }); return true; },
+    heldHooks: ({ id }) => rig.heldHook.get(id)?.held.length ?? 0,
+    releaseHook: ({ id }) => {
+      const hh = rig.heldHook.get(id);
+      rig.heldHook.delete(id);
+      const held = hh ? hh.held : [];
+      for (const a of held) f.inboxWake.onHook(...a);
+      return { released: held.length };
+    },
     releaseProviderStatus: ({ id }) => {
       const held = rig.heldProviderStatus.get(id) || [];
       rig.heldProviderStatus.delete(id);

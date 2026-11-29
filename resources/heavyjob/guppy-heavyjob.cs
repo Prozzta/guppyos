@@ -79,6 +79,7 @@ static class HeavyJob
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int cls, ref PORT_INFO info, int len);
     [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateIoCompletionPort(IntPtr file, IntPtr port, UIntPtr key, uint threads);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetQueuedCompletionStatus(IntPtr port, out uint bytes, out UIntPtr key, out IntPtr overlapped, uint ms);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
 
     const uint LIMIT_PRIORITY_CLASS = 0x20;
     const uint BELOW_NORMAL = 0x4000, NORMAL = 0x20;
@@ -480,6 +481,8 @@ static class HeavyJob
     //   close <id>            drop the job's handle (Guppy is done with it)
     // HEAVY-LOCK-RELEASE-LAG-197: the job messages that mean a process of the job is gone.
     const uint MSG_ACTIVE_PROCESS_ZERO = 4, MSG_EXIT_PROCESS = 7, MSG_ABNORMAL_EXIT_PROCESS = 8;
+    const uint SYNCHRONIZE = 0x00100000, WAIT_OBJECT_0 = 0, WAIT_FAILED = 0xFFFFFFFF;
+    const int ERROR_INVALID_PARAMETER = 87, ERROR_NOT_FOUND = 1168;
     const int JobObjectAssociateCompletionPortInformation = 7;
     static readonly object Out = new object();
     static readonly Dictionary<long, string> PortKeys = new Dictionary<long, string>();
@@ -510,10 +513,84 @@ static class HeavyJob
         }
     }
 
+    // Completion-port packets can be late or absent. A Job Object handle does NOT signal for an
+    // ordinary empty transition, so retain SYNCHRONIZE handles for one membership snapshot. Once
+    // every retained member has exited, take another snapshot: descendants can join after the
+    // first one. Only an empty re-check reports the same exit event as PortLoop.
+    // Its last line counts the member handles it opened and the ones it closed: the two are equal
+    // on every way out (an exit, a close request, a failed open or wait).
+    sealed class MemberWatch { public volatile bool Closed; public System.Threading.Thread Thread; }
+    static void WatchMembers(IntPtr job, string id, MemberWatch state)
+    {
+        var thread = new System.Threading.Thread(() =>
+        {
+            var handles = new Dictionary<int, IntPtr>();
+            bool started = false;
+            int opened = 0, closed = 0;
+            try
+            {
+                while (!state.Closed)
+                {
+                    if (handles.Count == 0)
+                    {
+                        var members = Members(job);
+                        if (members.Count == 0)
+                        {
+                            if (started)
+                            {
+                                Write("{\"event\":\"exit\",\"job\":\"" + id + "\",\"msg\":4,\"pid\":0}");
+                                return;
+                            }
+                            System.Threading.Thread.Sleep(25);
+                            continue;
+                        }
+                        started = true;
+                        foreach (int pid in members)
+                        {
+                            IntPtr h = OpenProcess(SYNCHRONIZE, false, pid);
+                            if (h == IntPtr.Zero)
+                            {
+                                int err = Marshal.GetLastWin32Error();
+                                if (err == ERROR_INVALID_PARAMETER || err == ERROR_NOT_FOUND) continue; // it already exited
+                                Write("{\"event\":\"watch\",\"action\":\"open-failed\",\"job\":\"" + id + "\",\"pid\":" + pid + ",\"error\":" + err + "}");
+                                return; // leave this job to HeavyJobs' existing poll
+                            }
+                            handles[pid] = h;
+                            opened++;
+                        }
+                        continue;
+                    }
+                    var exited = new List<int>();
+                    foreach (var pair in handles)
+                    {
+                        uint result = WaitForSingleObject(pair.Value, 0);
+                        if (result == WAIT_OBJECT_0) exited.Add(pair.Key);
+                        else if (result == WAIT_FAILED)
+                        {
+                            Write("{\"event\":\"watch\",\"action\":\"wait-failed\",\"job\":\"" + id + "\",\"pid\":" + pair.Key + "}");
+                            return; // unknown handle state: do not claim an exit
+                        }
+                    }
+                    foreach (int pid in exited) { if (CloseHandle(handles[pid])) closed++; handles.Remove(pid); }
+                    if (handles.Count != 0) System.Threading.Thread.Sleep(25);
+                }
+            }
+            catch { Write("{\"event\":\"watch\",\"action\":\"failed\",\"job\":\"" + id + "\"}"); }
+            finally
+            {
+                foreach (var pair in handles) if (CloseHandle(pair.Value)) closed++;
+                Write("{\"event\":\"watch\",\"action\":\"closed\",\"job\":\"" + id + "\",\"opened\":" + opened + ",\"closed\":" + closed + "}");
+            }
+        }) { IsBackground = true };
+        state.Thread = thread;
+        thread.Start();
+    }
+
     static int Serve()
     {
         var jobs = new Dictionary<string, IntPtr>();
         var keys = new Dictionary<string, long>();
+        var memberWatches = new Dictionary<string, MemberWatch>();
         long next = 0;
         IntPtr port = CreateIoCompletionPort(new IntPtr(-1), IntPtr.Zero, UIntPtr.Zero, 1);
         if (port != IntPtr.Zero) new System.Threading.Thread(() => PortLoop(port)) { IsBackground = true }.Start();
@@ -539,6 +616,9 @@ static class HeavyJob
                         if (job == IntPtr.Zero) throw new Exception("CreateJobObject failed (" + Marshal.GetLastWin32Error() + ")");
                         jobs[w[1]] = job;
                         keys[w[1]] = Watch(port, job, w[1], ref next);
+                        var memberWatch = new MemberWatch();
+                        memberWatches[w[1]] = memberWatch;
+                        WatchMembers(job, w[1], memberWatch);
                     }
                     Apply(job, w[2] == "1", w[3] == "1", cpuRate);
                     reply = "{\"ok\":true}";
@@ -562,6 +642,8 @@ static class HeavyJob
                 }
                 else if (w.Length == 2 && w[0] == "close")
                 {
+                    MemberWatch memberWatch;
+                    if (memberWatches.TryGetValue(w[1], out memberWatch)) { memberWatch.Closed = true; memberWatch.Thread.Join(100); memberWatches.Remove(w[1]); }
                     if (jobs.TryGetValue(w[1], out job)) { CloseHandle(job); jobs.Remove(w[1]); long k; if (keys.TryGetValue(w[1], out k)) { lock (PortKeys) PortKeys.Remove(k); keys.Remove(w[1]); } }
                     reply = "{\"ok\":true}";
                 }

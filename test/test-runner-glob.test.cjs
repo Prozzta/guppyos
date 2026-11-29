@@ -24,6 +24,7 @@ const { selectTestFiles } = runner;
 const run = (options) => runner.run({ jobRate: () => 0, mutantJournal: () => ({ owner: null, live: false, files: [] }), ...options });
 const helper = require('./tools/mutant-runner-helper.cjs');
 const os = require('node:os');
+const { nodeEnv } = require('./tools/node-env.cjs');
 
 test('MUTANT-JOURNAL-GATE bare node --test (god 5b1c57, Jim NIT): load-ts refuses mutated source under a dead-owner or foreign live journal, lets the census\'s own spawned suites (MUTANT_RUNNER_PID) and the runner itself load, and loads normally with no journal (MUTANT: a bare node --test runs on mutated bytes)', { timeout: 60_000 }, () => {
   const { spawnSync, spawn: spawnChild } = require('node:child_process');
@@ -36,7 +37,7 @@ test('MUTANT-JOURNAL-GATE bare node --test (god 5b1c57, Jim NIT): load-ts refuse
   fs.writeFileSync(file, 'export const x = 1;', 'utf8');
   const journal = (owner) => fs.writeFileSync(helper.journalPath(root), JSON.stringify({ owner, records: [{ file, original: Buffer.from('export const x = 1;').toString('base64') }] }), 'utf8');
   const bare = (env = {}) => spawnSync(process.execPath, ['-e', "process.stdout.write(String(require('./test/load-ts.cjs')('src/x.ts').x))"],
-    { cwd: root, encoding: 'utf8', timeout: 30_000, env: { ...process.env, NODE_PATH: path.join(REPO, 'node_modules'), MUTANT_RUNNER_PID: '', ...env } });
+    { cwd: root, encoding: 'utf8', timeout: 30_000, env: nodeEnv({ ...process.env, NODE_PATH: path.join(REPO, 'node_modules'), MUTANT_RUNNER_PID: '', ...env }) });
   // No journal: loads.
   let r = bare(); assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '1');
   // Dead owner, mutant on disk: a bare load is refused with the recover command; the bytes stay (recover() is the fix).
@@ -79,7 +80,8 @@ test('MUTANT-JOURNAL-GATE NIT 1 (god 9cb49c, Jim 967fa3): new-floor-knowhow and 
   const SUITES = ['test/new-floor-knowhow.test.cjs', 'test/rebrand-internal-names-182.test.cjs'];
   // INT 1.1.103: both suites now require tools/own-job.cjs first (BARE-NODE-TEST-NO-OWNER); without run-tests.cjs
   // in this bare tree it says so on stderr and the suite runs on.
-  for (const rel of [...SUITES, 'test/tools/mutant-runner-helper.cjs', 'test/tools/ps-env.cjs', 'test/tools/own-job.cjs']) fs.copyFileSync(path.join(REPO, rel), path.join(root, rel));
+  // RUNNER-NOCOLOR-FORCECOLOR-STDERR: own-job.cjs requires tools/colour-env.cjs on load, so the bare tree carries it too.
+  for (const rel of [...SUITES, 'test/tools/mutant-runner-helper.cjs', 'test/tools/ps-env.cjs', 'test/tools/own-job.cjs', 'test/tools/colour-env.cjs']) fs.copyFileSync(path.join(REPO, rel), path.join(root, rel));
   const cli = path.join(root, 'resources', 'memory-cli.cjs');
   const dead = { pid: 2147483000, start: '2026-10-25T15:23:08Z' };
   const journal = (file, owner = dead) => fs.writeFileSync(helper.journalPath(root), JSON.stringify({ owner, records: [{ file, original: Buffer.from('const CLAIM_VERBS = new Set([]);').toString('base64') }] }), 'utf8');
@@ -126,8 +128,8 @@ test('MUTANT-JOURNAL-GATE NIT 2 (god 9cb49c, Jim 967fa3): release-worktrees-muta
   assert.match(src, /\nrecover\(ROOT\);\r?\nif \(process\.argv\.includes\('--recover-only'\)\) process\.exit\(0\);/, 'recover before the baseline, then the recover-only exit');
   // A killed run: the journal names a dead owner and scripts/release-worktrees.cjs carries the mutant.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'c90-nit2-'));
-  fs.mkdirSync(path.join(root, 'scripts')); fs.mkdirSync(path.join(root, 'test', 'tools'), { recursive: true });
-  for (const rel of [runner, 'test/tools/mutant-runner-helper.cjs', 'test/tools/mutant-tap.cjs', 'test/tools/ps-env.cjs']) fs.copyFileSync(path.join(REPO, rel), path.join(root, rel));
+  fs.mkdirSync(path.join(root, 'scripts')); fs.mkdirSync(path.join(root, 'test', 'tools'), { recursive: true }); fs.mkdirSync(path.join(root, 'tools'));
+  for (const rel of [runner, 'test/tools/mutant-runner-helper.cjs', 'test/tools/mutant-tap.cjs', 'test/tools/node-env.cjs', 'tools/node-env.cjs', 'test/tools/ps-env.cjs']) fs.copyFileSync(path.join(REPO, rel), path.join(root, rel));
   const file = path.join(root, 'scripts', 'release-worktrees.cjs');
   fs.writeFileSync(file, 'if (false) rotated = 1;\r\n', 'utf8');
   fs.writeFileSync(helper.journalPath(root), JSON.stringify({ owner: { pid: 2147483000, start: '2026-10-25T15:23:08Z' }, records: [{ file, original: Buffer.from('if (newest) rotated = 1;\r\n').toString('base64') }] }), 'utf8');
@@ -515,7 +517,9 @@ const { readRec } = own;
 function leftBehind(rec) {
   const { tree } = own.ownTreeOrThrow(own.processTable(), rec);
   own.killVerified(tree);
-  return tree.map((r) => `${r.pid} ${r.name}`);
+  // GATE178-WATCHDOG-LATE-SNAPSHOT-RED-108: each leftover names its parent, so an orphan (a conhost whose
+  // file process is gone) reads as one in the red without a rerun.
+  return tree.map((r) => `${r.pid} ${r.name} ppid=${r.ppid}`);
 }
 /** The hung file's node child: gone, or (polled 5 s) still ours. A pid that now belongs to another process is gone. */
 function childStillRunning(rec) {
@@ -620,17 +624,20 @@ test('END TO END: a file that finishes its tests but never exits is killed at th
     const e = sink();
     let out = '';
     // Captured, so the inner TAP never mixes into this file's own report.
-    const spawn = (args, opts) => { const r = spawnSync(process.execPath, args, { ...opts, stdio: 'pipe', encoding: 'utf8' }); out = r.stdout; return r; };
+    const spawn = (args, opts) => { const r = spawnSync(process.execPath, args, { ...opts, env: nodeEnv(opts.env), stdio: 'pipe', encoding: 'utf8' }); out = r.stdout; return r; };
     const t0 = Date.now();
-    const code = run({ testDir: dir, cwd: dir, spawn, timeoutMs: 4_000, isTTY: false, log: () => {}, err: e.write, failureFile: () => path.join(dir, 'failures.json') });
+    // The events file lives in dir: the runner keeps a killed file's records next to it and never
+    // removes a keep, so the default (os.tmpdir()) would leave kept-* behind as a TEMP LEAK.
+    const code = run({ testDir: dir, cwd: dir, spawn, timeoutMs: 4_000, isTTY: false, log: () => {}, err: e.write, failureFile: () => path.join(dir, 'failures.json'), eventsFile: path.join(dir, 'events.jsonl') });
+    assert.ok(fs.existsSync(path.join(dir, 'kept-events.jsonl')), 'the killed file\'s records were kept next to the events file, inside dir');
     assert.notStrictEqual(code, 0, 'a hung file fails the run');
     assert.ok(Date.now() - t0 < 60_000, `ended at the limit, not never (${Date.now() - t0} ms)`);
     assert.match(e.lines.join('\n'), /FILE TIMED OUT after 4000 ms .*a-hung\.test\.cjs/);
     assert.doesNotMatch(e.lines.join('\n'), /b-ok/, 'only the hung file is named');
     assert.match(out, /^ok \d+ - ok$/m, 'the healthy file still ran and passed');
-    assert.strictEqual(childStillRunning(readRec(pidFile, 'node.exe')), false, 'the hung file\'s child process was killed with it');
+    assert.strictEqual(childStillRunning(readRec(pidFile, path.basename(process.execPath))), false, 'the hung file\'s child process was killed with it');
     // The file's own children (the ConPTY conhost among them) are gone too, not orphaned.
-    const left = leftBehind(readRec(filePidFile, 'node.exe'));
+    const left = leftBehind(readRec(filePidFile, path.basename(process.execPath)));
     assert.deepStrictEqual(left, [], `the hung file's process tree outlived the run: ${left.join(', ')}`);
     if (HAS_PTY) assert.match(e.lines.join('\n'), /FILE TIMED OUT/, 'the ConPTY case is the real one');
   } catch (err) {
@@ -814,8 +821,71 @@ test('PIN: against the REAL test directory discovery is root tests plus only fol
   // PTY-HOLD-NODEPTY-HANDOFF: + 1 (pty-hold-nodepty-handoff). TRAIN-106I: 608 + 1 = 609.
   // TERM-PATTERN-COLOR: + 1 (terminal-pattern-color). TRAIN-106J: 609 + 1 = 610.
   // TERM-FONT-JETBRAINS: + 1 (term-font-picker-harness). INT-1.1.107: 610 + 1 = 611.
-  // TERM-FONT-SETTINGS-107: + 1 (term-font-settings-107). 611 + 1 = 612.
-  assert.equal(files.length, 612,`the focused suite must retain its pre-fold file count, got ${files.length}`);
+  // LAG-SYNC-IO-107: + 1 (lag-sync-io-107). INT-1.1.107: 611 + 1 = 612.
+  // TEST-TEMP-LEAK-UNDER-LOAD: + 1 (await-exit). INT-1.1.107: 612 + 1 = 613.
+  // LAG-SYNC-WRITES-107: + 1 (lag-sync-writes-107). INT-1.1.108: 613 + 1 = 614 (root test/*.test.cjs 573).
+  // TERM-FONT-SETTINGS-107 (1.1.107, from main): + 1 (term-font-settings-107). INT-1.1.108: 614 + 1 = 615 (root test/*.test.cjs 574).
+  // REGISTRY-RENAME-EPERM-107: + 1 (registry-rename-eperm-107). LAG-ROUTE-WRITES-108: 615 + 1 = 616.
+  // ROUTER-ASYNC-DELIVER-107: + 1 (router-inbox-write-fault-107). LAG-ROUTE-WRITES-108: 616 + 1 = 617 (root test/*.test.cjs 576).
+  // LAG-LEDGER-SCANS-108: + 1 (mail-ledger-index). 617 + 1 = 618 (root test/*.test.cjs 577).
+  // LAG-LEDGER-DRAFT-COPY-108: + 1 (mail-ledger-draft-copy). 618 + 1 = 619 (root test/*.test.cjs 578).
+  // HEAVY-LOCK-SCRIPT-ELECTRON-LIGHT-108: + 1 (heavy-lock/heavy-lock-script-electron-108). 619 + 1 = 620.
+  // PTY-EARLY-KILL-EPIPE-108: + 1 (pty-conout-worker-epipe). INT-1.1.108: 620 + 1 = 621.
+  // ASYNC-RENAME-POSIX-107: + 1 (async-rename-posix-107). INT-1.1.108 batch A: 621 + 1 = 622.
+  // TERM-FONT-LATE-OPEN-COVERAGE-108: + 1 (term-font-late-open-harness). INT-1.1.108 batch A: 622 + 1 = 623.
+  // CLAIMS-REKEY-SHARED-KEY: + 1 (claims-rekey-shared-key). INT-1.1.108 batch A: 623 + 1 = 624.
+  // CLAIMS-REKEY-ENTRYPOINT-108: + 1 (claims-rekey-entrypoint). INT-1.1.108 batch B: 624 + 1 = 625.
+  // DRILL-TREE-SELF-BUILD-108: + 1 (drill-tree-183). INT-1.1.108 batch C: 625 + 1 = 626.
+  // RIG-NODE-DIR-SHARED-108: + 1 (rig-node-dir-shared-108). 626 + 1 = 627.
+  // TEST-EXECPATH-ENV-108: + 1 (execpath-env-guard). INT-1.1.108 batch D: 627 + 1 = 628.
+  // GIT-RUN-HARDEN-108: + 1 (git-run-harden-108). 628 + 1 = 629.
+  // BARE-SPAWN-CWD-HIJACK-108: + 1 (bare-spawn-cwd-hijack-108). 629 + 1 = 630.
+  // BARE-SPAWN-CWD-HIJACK-108: + 1 (bare-spawn-gh-108). 630 + 1 = 631.
+  // BREAKER-REPLY-UNDELIVERABLE-108: + 1 (breaker-reply-undeliverable-108). 631 + 1 = 632.
+  // QUOTA-BACKOFF-108 (A11): + 1 (quota-backoff-108). 632 + 1 = 633 (root test/*.test.cjs 591).
+  // SCRATCH-DISK-REAP-108: + 6 (recursive-rm-census, scratch-disk, electron-rmsync-link-safe,
+  // electron-rmsync-agent-writable, electron-rmsync-jitter, worktree-reaper-link-safe). 633 + 6 = 639.
+  // SCRATCH-DISK-REAP-108 Jim MUST: + 1 (tools-load-ts-journal). 639 + 1 = 640.
+  // ARMED-TRIGGERS-LOST-ON-RESTART-108 (A9): + 1 (armed-triggers-108). 640 + 1 = 641 (root test/*.test.cjs 599).
+  // MAIL-POSITIVE-RECEIPT (A14): + 1 (mail-positive-receipt-108). 641 + 1 = 642 (root test/*.test.cjs 600).
+  // SECRETS-ATOMIC-SAVE-108: + 1 (secrets-atomic-save). 642 + 1 = 643.
+  // LAG-MAIN-SYNC-REMAINDER-108: + 1 (lag-main-sync-remainder-108). 643 + 1 = 644.
+  // FS-REMOVE-READDIR-GAP-108: + 2 (fs-handle-remove-tree, fs-remove-gap). 644 + 2 = 646.
+  // LAG-CLAIMS-SEGMENTS-ASYNC-108: + 1 (lag-claims-segments-async-108). 646 + 1 = 647.
+  // MAIL-EPOCHS-TEARDOWN-RACE-108: + 1 (hive-read-drain). 647 + 1 = 648 (root test/*.test.cjs 606).
+  // ELECTRON-RM-READONLY-EPERM-108: + 1 (rm-tree-readonly-108). 648 + 1 = 649 (root test/*.test.cjs 607).
+  // PTY-NATURAL-EXIT-NO-KILL-LEAK: + 1 (pty-natural-exit-leak). 649 + 1 = 650 (root test/*.test.cjs 608).
+  // ELECTRON-RM-EPERM-UNKNOWN-CAUSE-108: + 1 (hive-dispose-closes-handles-108). 650 + 1 = 651 (root test/*.test.cjs 609).
+  // LAG-NAMED-STALLS-RESIDUAL-108: + 1 (lag-named-stalls-residual-108). 651 + 1 = 652 (root test/*.test.cjs 610).
+  // LAG-TASKS-WRITE-SYNC-READ-108: + 1 (lag-tasks-write-sync-read-108). 652 + 1 = 653 (root test/*.test.cjs 611).
+  // FLAKE-RIG-NODE-LOOKUP-UNDER-LOAD-108: + 1 (rig-node-lookup-inproc-108). 653 + 1 = 654 (root test/*.test.cjs 612).
+  // FLAKE-RIG-NODE-LOOKUP-UNDER-LOAD-108: + 1 (lookup-path-search-108). 654 + 1 = 655 (root test/*.test.cjs 613).
+  // WORKERWAKE-SETTLE-AFTER-IDLE-DROP: + 1 (workerwake-settle-after-idle-108). 655 + 1 = 656 (root test/*.test.cjs 614).
+  // GOD-TERMINAL-CONTROL 108: + 1 (gtc-done-108). 656 + 1 = 657 (root test/*.test.cjs 615).
+  // PTY-CONHOST-LEAK-NATIVE: + 1 (pty-conhost-leak-native). 657 + 1 = 658 (root test/*.test.cjs 616).
+  // PTY-CONHOST-LEAK-NATIVE: + 1 (pty-no-pause-pin). 658 + 1 = 659 (root test/*.test.cjs 617).
+  // FLAKE-FS-REMOVE-GAP-RACE-CHILD-FAILED-108: + 1 (fs-remove-gap-report). 659 + 1 = 660 (root test/*.test.cjs 618).
+  // HEAVY-LOCK-CODEX-APPLYPATCH-AS-BASH: + 1 (heavy-lock/heavy-lock-codex-applypatch-108). 660 + 1 = 661 (root test/*.test.cjs 618).
+  // PTY-CONHOST-ORPHAN-OWNER-DEATH: + 2 (pty-conhost-orphan-owner-death-108, pty-openconsole-da1-108). 661 + 2 = 663 (root test/*.test.cjs 620).
+  // HEAVY-LOCK-SH-SCRIPT-NOT-DENIED-108: + 1 (heavy-lock/heavy-lock-cpu-burner-108). 663 + 1 = 664 (root test/*.test.cjs 620).
+  // NODEPTY-CONSOLE-LIST-KILL-SIBLINGS: + 1 (nodepty-console-list-kill). 664 + 1 = 665 (root test/*.test.cjs 621). Landed after HEAVY-LOCK-SH-SCRIPT-NOT-DENIED-108.
+  // HEAVYCPU-SERVE-REQ-TIMEOUT-DROPS-ALL-JOBS-108: + 1 (heavycpu-serve-req-timeout-108). 665 + 1 = 666 (root test/*.test.cjs 622).
+  // HEAVY-LOCK-FUNC-CALL-LOOP-108: + 1 (heavy-lock/heavy-lock-func-call-loop-108, a folded file). 666 + 1 = 667 (root test/*.test.cjs 622).
+  // HEAVY-LOCK-XARGS-FIND-EXEC-LOOP-108: + 1 (heavy-lock/heavy-lock-xargs-find-exec-108, a folded file). 667 + 1 = 668 (root test/*.test.cjs 622).
+  // HEAVY-LOCK-NOHUP-DRIVER-UNREGISTERED-108: + 1 (heavy-lock/heavy-lock-nohup-held-job-108, a folded file). 668 + 1 = 669 (root test/*.test.cjs 622).
+  // HEAVY-JOB-CREATE-TIMEOUT-UNHELD-108: + 1 (heavy-job-create-timeout-108). 669 + 1 = 670 (root test/*.test.cjs 623).
+  // RIG-ELECTRON-LEG-NOT-ISOLATED-108: + 1 (rig-electron-leg-node-108). 670 + 1 = 671 (root test/*.test.cjs 624). Landed after HEAVY-JOB-CREATE-TIMEOUT-UNHELD-108.
+  // FLAKE-BARE-OWNER-CIM-LOOKUP-TIMEOUT-108: + 1 (own-procs-powershell-why). 671 + 1 = 672 (root test/*.test.cjs 625).
+  // FLAKE-OWN-PROCS-POWERSHELL-EXIT-NEG1-EMPTY-108: + 1 (own-procs-neg1-diag-108). 672 + 1 = 673 (root test/*.test.cjs 626).
+  // MAILRIG-EVENTLOG-EMPTY-READS-COMMAND-FAILED-108: + 1 (mail-rig-eventlog-read). 673 + 1 = 674 (root test/*.test.cjs 627).
+  // WAKE-CODEX-MODAL-PROMPT-BLOCKS-108: + 1 (wake-codex-modal-108). 674 + 1 = 675 (root test/*.test.cjs 628).
+  // RUNNER-REMOVEJAIL-FOLLOWS-JUNCTIONS-ELECTRON-108: + 1 (runner-cleanup-link-safe-108). 675 + 1 = 676 (root test/*.test.cjs 629).
+  // RUNNER-NOCOLOR-FORCECOLOR-STDERR: + 1 (colour-env). 676 + 1 = 677 (root test/*.test.cjs 630). Landed after RUNNER-REMOVEJAIL-FOLLOWS-JUNCTIONS-ELECTRON-108.
+  // ELECTRON-LEG-RUNNER-SHELL-GUARD-108: + 1 (runner-shell-guard-108). 677 + 1 = 678 (root test/*.test.cjs 631).
+  // FLOOR-INBOX-HOLD-DELAYS-BENCH-GO-108: + 1 (heavy-lock/heavy-slot-named-handoff-108). 678 + 1 = 679 (root test/*.test.cjs 631).
+  // HEAVY-LOCK-ADMITTED-BENCH-WHILE-HELD-108: + 1 (heavy-lock/heavy-held-one-run-108). 679 + 1 = 680 (root test/*.test.cjs 631). Landed after FLOOR-INBOX-HOLD-DELAYS-BENCH-GO-108.
+  // HEAVY-LOCK-HELPER-TIMEOUT-FAILOPEN-108: + 1 (heavy-lock/heavy-lock-helper-timeout-108). 680 + 1 = 681 (root test/*.test.cjs 631).
+  assert.equal(files.length, 681,`the focused suite must retain its pre-fold file count, got ${files.length}`);
   assert.deepStrictEqual([...files].sort(), [...direct, ...folded].sort(), 'the complete focused set is the root set plus the 16 folded tests');
   assert.ok(files.includes(path.join('heavy-lock', 'heavy-lock-adhoc-node.test.cjs')), 'the heavy-lock feature folder is included');
   assert.ok(files.includes(path.join('start-fixes-163', 'start-fixes-163-boot-submit.test.cjs')), 'the start-fixes feature folder is included');
@@ -849,6 +919,22 @@ test('watchdog: picks ONLY a test-file process under the runner\'s node --test t
   assert.strictEqual(fileOf('node.exe -e 1'), null);
 });
 
+test('GATE178 Electron leg: the watchdog finds the due file when the runner and its node --test run on electron.exe (ELECTRON_RUN_AS_NODE)', () => {
+  const { dueFiles } = require('./tools/file-watchdog.cjs');
+  const now = 1_000_000;
+  const P = (pid, ppid, name, cmd, age) => ({ pid, ppid, name, cmd, startedAt: now - age });
+  const E = 'C:/r/node_modules/electron/dist/electron.exe';
+  const procs = [
+    P(10, 1, 'electron.exe', `${E} test/tools/run-tests.cjs`, 999_999),
+    P(20, 10, 'electron.exe', `${E} --test --test-reporter=tap a.test.cjs`, 900_000),
+    P(30, 20, 'electron.exe', `${E} C:/r/test/hung.test.cjs`, 6_000),
+    P(21, 10, 'Guppy.exe', 'Guppy.exe --test x.test.cjs', 900_000),          // another image: not the runner's node --test
+    P(31, 21, 'Guppy.exe', 'Guppy.exe C:/r/test/other.test.cjs', 900_000)
+  ];
+  assert.deepStrictEqual(dueFiles(procs, 10, 5_000, now), [{ pid: 30, file: 'C:/r/test/hung.test.cjs', ageMs: 6_000 }],
+    'GATE178: UNDER THE ELECTRON LEG THE WATCHDOG FINDS THE HUNG FILE (its node --test runs on the runner\'s own image)');
+});
+
 test('watchdog: a due file is RECORDED before its tree is killed, once, and named even if the kill fails', () => {
   // The kill ends the file, node --test returns and the runner stops the watchdog at once: a record
   // written after a slow taskkill was lost (1.1.76 final gate #4, round 3/a, a run that named no file).
@@ -878,10 +964,10 @@ test('END TO END, the backstop alone (no watchdog): node --test\'s own file time
     // Bounded: spawnSync blocks the event loop, so the test's own timeout cannot fire; a backstop
     // that never kills must FAIL this test, not hang the suite (Jim, gate of 62c39414, mutant A).
     let timedOut = false;
-    const spawn = (args, opts) => { const r = spawnSync(process.execPath, args, { ...opts, stdio: 'pipe', encoding: 'utf8', timeout: 90_000, killSignal: 'SIGKILL' }); timedOut = timedOut || (r.error && r.error.code) === 'ETIMEDOUT'; return r; };
+    const spawn = (args, opts) => { const r = spawnSync(process.execPath, args, { ...opts, env: nodeEnv(opts.env), stdio: 'pipe', encoding: 'utf8', timeout: 90_000, killSignal: 'SIGKILL' }); timedOut = timedOut || (r.error && r.error.code) === 'ETIMEDOUT'; return r; };
     // GUPPY-NODE-LTS: the REAL backstop (the runner's own), on every Node: an injected watchdog would
     // otherwise turn it off, and Node 24's --test-timeout never kills this file.
-    const code = run({ testDir: dir, cwd: dir, spawn, timeoutMs: 3_000, isTTY: false, log: () => {}, err: e.write, failureFile: () => path.join(dir, 'failures.json'), watchdog: () => ({ stop: () => {} }), backstop: runner.startBackstop });
+    const code = run({ testDir: dir, cwd: dir, spawn, timeoutMs: 3_000, isTTY: false, log: () => {}, err: e.write, failureFile: () => path.join(dir, 'failures.json'), watchdog: () => ({ stop: () => {} }), backstop: runner.startBackstop, eventsFile: path.join(dir, 'events.jsonl') });
     assert.equal(timedOut, false, 'THE BACKSTOP NEVER ENDED THE FILE: node --test was still running at 90 s');
     assert.notStrictEqual(code, 0, 'a hung file fails the run');
     assert.match(e.lines.join('\n'), /FILE TIMED OUT after 3000 ms \(the runner's backstop killed it at 23000 ms\): .*a-hung\.test\.cjs/);
@@ -924,12 +1010,51 @@ test('watchdog timing: polls at a tenth of the limit (1-30 s); node --test\'s ba
   }
 });
 
-test('GATE-178: a watchdog whose snapshot is 8 s late still TREE-kills a hung ConPTY file before the backstop (no orphaned conhost)', { timeout: 120_000, skip: !HAS_PTY && 'needs node-pty on win32' }, () => {
+/**
+ * GATE178-WATCHDOG-LATE-SNAPSHOT-RED-108: what the GATE-178 run proves, judged in order, so a red names
+ * its real cause. The 3a42324b red took about 3 s, before the 8 s late watchdog even existed, yet it
+ * could only say "A LATE WATCHDOG STILL TREE-KILLS FIRST": an orphaned tree was blamed on a watchdog
+ * that never ran. The tree check means something only once the late watchdog is known to have killed
+ * the file. null = the run proves it.
+ */
+function lateWatchdogVerdict({ code, errText, out, ms, left }) {
+  const said = `runner said: ${errText.trim() || '(nothing)'}; the file's node --test output (tail): ${String(out).trim().slice(-1500) || '(none)'}`;
+  if (code === 0) return `a hung file fails the run, yet it exited 0 after ${ms} ms; ${said}`;
+  if (left === null) return `THE HUNG FILE NEVER WROTE ITS PID: it never got to its ConPTY (run ${ms} ms, code ${code}); ${said}`;
+  if (!/FILE TIMED OUT after 4000 ms \(it never finished; the watchdog killed it\): .*a-hung\.test\.cjs/.test(errText)) {
+    if (/FILE TIMED OUT after 4000 ms \(the runner's backstop killed it/.test(errText)) {
+      return `THE BACKSTOP CAME BEFORE THE LATE WATCHDOG: the floor leaves no room for a 12 s late snapshot (run ${ms} ms; tree left: ${left.join(', ') || 'none'}); ${said}`;
+    }
+    return `THE HUNG FILE ENDED BY ITSELF after ${ms} ms, before the late watchdog killed it, so there is no watchdog kill to judge (tree left: ${left.join(', ') || 'none'}, code ${code}); ${said}`;
+  }
+  if (left.length) return `A LATE WATCHDOG STILL TREE-KILLS FIRST: the hung file's tree outlived the run: ${left.join(', ')}`;
+  return null;
+}
+
+test('GATE-178 verdict: an early end, a backstop first, a missing pid and an orphaned tree each get their OWN cause', () => {
+  const watchdogKill = '[test-runner] FILE TIMED OUT after 4000 ms (it never finished; the watchdog killed it): C:/t/a-hung.test.cjs';
+  const backstopKill = "[test-runner] FILE TIMED OUT after 4000 ms (the runner's backstop killed it at 7000 ms): C:/t/a-hung.test.cjs";
+  assert.strictEqual(lateWatchdogVerdict({ code: 1, errText: watchdogKill, out: '', ms: 11_000, left: [] }), null, 'the late watchdog killed the whole tree: proven');
+  // The 3a42324b shape: about 3 s, no watchdog kill, the ConPTY tree orphaned by the file's own end.
+  // (no TAP words in this fixture: census-reporter-tap would then read this whole file as a TAP parser)
+  const early = lateWatchdogVerdict({ code: 1, errText: '', out: 'FILE-OUTPUT-1 a ConPTY killed before its first output\nFILE-OUTPUT-2', ms: 3_000, left: ['11 conhost.exe', '12 cmd.exe', '13 PING.EXE'] });
+  assert.match(early, /THE HUNG FILE ENDED BY ITSELF after 3000 ms/);
+  assert.match(early, /11 conhost\.exe/, 'what it left is named');
+  assert.match(early, /FILE-OUTPUT-1 a ConPTY killed[\s\S]*FILE-OUTPUT-2/, 'the file\'s own output is carried');
+  assert.doesNotMatch(early, /LATE WATCHDOG STILL TREE-KILLS/, 'a watchdog that never ran is not blamed');
+  assert.match(lateWatchdogVerdict({ code: 1, errText: backstopKill, out: '', ms: 8_000, left: ['11 conhost.exe'] }), /THE BACKSTOP CAME BEFORE THE LATE WATCHDOG/);
+  assert.match(lateWatchdogVerdict({ code: 1, errText: '', out: 'Error: boom', ms: 900, left: null }), /NEVER WROTE ITS PID.*Error: boom/);
+  assert.match(lateWatchdogVerdict({ code: 0, errText: '', out: '', ms: 900, left: [] }), /yet it exited 0/);
+  assert.match(lateWatchdogVerdict({ code: 1, errText: watchdogKill, out: '', ms: 11_000, left: ['11 conhost.exe'] }), /A LATE WATCHDOG STILL TREE-KILLS FIRST: .*11 conhost\.exe/);
+});
+
+test('GATE-178: a watchdog whose snapshot is 12 s late still TREE-kills a hung ConPTY file before the backstop (no orphaned conhost)', { timeout: 120_000, skip: !HAS_PTY && 'needs node-pty on win32' }, () => {
   const os = require('node:os');
   const { spawn, spawnSync } = require('node:child_process');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-late-'));
   let failed = null;
   let wrapper = null;
+  let stopErr = null;
   try {
     const filePidFile = path.join(dir, 'file.pid');
     fs.writeFileSync(path.join(dir, 'a-hung.test.cjs'), [
@@ -946,24 +1071,65 @@ test('GATE-178: a watchdog whose snapshot is 8 s late still TREE-kills a hung Co
       '});'
     ].join('\n'));
     const e = sink();
-    // The real watchdog, started 8 s late: a slow PowerShell snapshot under load (9.6 s seen), and
-    // past the old backstop (limit + 3 polls = 7 s), so only the 20 s floor lets the tree kill win.
+    // The real watchdog, started 12 s late: worse than the slowest PowerShell snapshot seen under load
+    // (9.6 s), and far enough past the floorless backstop (limit + 3 polls = 7 s, plus its own ~1-2 s
+    // PowerShell verify) that without the 20 s floor the backstop ALWAYS kills first. At 8 s the two
+    // raced: with the floor cut to 0 the watchdog still won (17 s, green), so the floor had no teeth.
     const lateWatchdog = (limitMs, outFile) => {
       const args = [runner.WATCHDOG, String(process.pid), String(limitMs), outFile, String(runner.watchdogPollMs(limitMs))];
-      wrapper = spawn(process.execPath, ['-e', `setTimeout(() => { const c = require('child_process').spawn(process.execPath, ${JSON.stringify(args)}, { stdio: 'ignore', windowsHide: true }); c.on('exit', () => process.exit(0)); }, 8000);`], { stdio: 'ignore', windowsHide: true });
-      const rec = { pid: wrapper.pid, bornMs: Date.now(), name: 'node.exe' };
+      wrapper = spawn(process.execPath, ['-e', `setTimeout(() => { const c = require('child_process').spawn(process.execPath, ${JSON.stringify(args)}, { stdio: 'ignore', windowsHide: true }); c.on('exit', () => process.exit(0)); }, 12000);`], { stdio: 'ignore', windowsHide: true });
+      // GATE178 (Jim MUST 1): never wait on the wrapper. Its watchdog lives until this process is gone, so a
+      // ref'd wrapper that was not killed kept this file alive forever (a pass, then a hang).
+      wrapper.unref();
+      const rec = { pid: wrapper.pid, bornMs: Date.now(), name: path.basename(process.execPath) };   // electron.exe under the Electron leg
       // the wrapper and the watchdog it started: its own tree, verified (not taskkill /T: TEST-GLOB-PID-RECYCLE)
-      return { stop: () => { try { own.killOwnTree(rec); } catch { /* gone */ } } };
+      // GATE178 (Electron leg): a wrong record (named node.exe on electron.exe) left the late watchdog alive and
+      // the run hung 23 min. killOwnTree does not throw on that: it returns what it killed. So the stop FAILS
+      // unless the wrapper's own pid is among the killed, with no stranger; then the wrapper is ended through
+      // its own handle (never a recycled pid) so the run still ends, red.
+      return { stop: () => {
+        try {
+          const r = own.killOwnTree(rec);
+          if (r.stranger) stopErr = new Error(`pid ${rec.pid} is a stranger (${r.stranger.name}), not the recorded ${rec.name}`);
+          else if (!r.killed.some((k) => k.pid === rec.pid)) stopErr = new Error(`the wrapper pid ${rec.pid} (${rec.name}) was not killed (killed [${r.killed.map((k) => k.pid)}], skipped [${r.skipped.map((k) => k.pid)}])`);
+        } catch (err) { stopErr = err; }
+        if (stopErr) { try { wrapper.kill('SIGKILL'); } catch { /* already gone */ } }
+      } };
     };
-    const spawnTap = (args, opts) => spawnSync(process.execPath, args, { ...opts, stdio: 'pipe', encoding: 'utf8' });
-    const code = run({ testDir: dir, cwd: dir, spawn: spawnTap, timeoutMs: 4_000, isTTY: false, log: () => {}, err: e.write, failureFile: () => path.join(dir, 'failures.json'), watchdog: lateWatchdog });
-    assert.notStrictEqual(code, 0, 'a hung file fails the run');
-    const left = leftBehind(readRec(filePidFile, 'node.exe'));
-    assert.deepStrictEqual(left, [], `A LATE WATCHDOG STILL TREE-KILLS FIRST: the hung file's tree outlived the run: ${left.join(', ')}`);
+    // Bounded (spawnSync blocks this file's own timeout): a run nothing ends FAILS here, it does not hang.
+    let out = '';
+    // GATE178 (Electron leg): output to a FILE, not pipes. The timeout's SIGKILL ends only the `--test`
+    // child; a surviving file tree (conhost, ping) held the pipes and spawnSync never returned.
+    const outPath = `${dir}.out`;
+    const spawnTap = (args, opts) => {
+      const fd = fs.openSync(outPath, 'w');
+      let r;
+      try { r = spawnSync(process.execPath, args, { ...opts, env: nodeEnv(opts.env), stdio: ['ignore', fd, fd], timeout: 90_000, killSignal: 'SIGKILL' }); } finally { fs.closeSync(fd); }
+      out = `${fs.readFileSync(outPath, 'utf8')}${r.error ? `\n(spawn: ${r.error.code || r.error.message})` : ''}`;
+      return r;
+    };
+    const t0 = Date.now();
+    // GATE178-WATCHDOG-LATE-SNAPSHOT-RED-108: the REAL backstop, at its real floor. Injecting spawn and
+    // watchdog turns the backstop off by default, so "before the backstop" was never raced: a floor cut
+    // to 3 s kept this test green. Now a backstop that comes first is a red that says so.
+    // The events file lives in dir: a grandchild lost at the tree kill makes the runner keep the
+    // file's records next to it (never removed), and the default (os.tmpdir()) would leak kept-*.
+    const code = run({ testDir: dir, cwd: dir, spawn: spawnTap, timeoutMs: 4_000, isTTY: false, log: () => {}, err: e.write, failureFile: () => path.join(dir, 'failures.json'), watchdog: lateWatchdog, backstop: runner.startBackstop, eventsFile: path.join(dir, 'events.jsonl') });
+    const ms = Date.now() - t0;
+    // The tree is judged (and what is left killed) whatever the verdict; no record = no tree to judge.
+    const left = fs.existsSync(filePidFile) ? leftBehind(readRec(filePidFile, path.basename(process.execPath))) : null;
+    const verdict = lateWatchdogVerdict({ code, errText: e.lines.join('\n'), out, ms, left });
+    // GATE178-WATCHDOG-LATE-SNAPSHOT-RED-108: the 3a42324b red kept only its failing row; its text was lost.
+    // The verdict also goes out as ONE stderr line (node --test prints it as a "#" line beside that row), so
+    // a log cut down to the failing rows still says why. The assertion below is unchanged.
+    if (verdict) process.stderr.write(`GATE-178 RED (run ${ms} ms, code ${code}): ${verdict.replace(/\s*[\r\n]+\s*/g, ' | ')}\n`);
+    if (verdict) assert.fail(verdict);
+    if (stopErr) assert.fail(`the late watchdog's wrapper could not be stopped: ${stopErr.message}`);
   } catch (err) {
     failed = err;
     throw err;
   } finally {
+    try { fs.rmSync(`${dir}.out`, { force: true }); } catch { /* a survivor still holds it: the tree verdict already failed */ }
     const r = removeWhenFree(dir);
     if (!r.removed && !failed) assert.fail(`the temp folder was still in use ${r.waitedMs} ms after the run (${r.code}); recent processes: ${recentProcesses()}`);
   }

@@ -29,13 +29,17 @@ require('./tools/own-job.cjs');
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
+// Under Electron `fs` shows a *.asar as a folder: writing the fixture's app.asar is 'Invalid
+// package', and a listing does not name it as a file. The fixtures are real files, so this file
+// takes the unpatched fs there (PTY-HOLD-FIXTURE-ASAR-INVALID-PACKAGE-108).
+const fs = process.versions.electron ? require('original-fs') : require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('./load-ts.cjs');
 const { readSource } = require('./read-source.cjs');
-const { tempDir } = require('./tools/test-temp.cjs');
+const { tempDir, removeDir } = require('./tools/test-temp.cjs');
+const { archiveClosed } = require('./tools/asar-closed.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const PTYF = 'src/main/pty.ts';
@@ -144,28 +148,9 @@ test('holdRoot adopts a handoff, falls back to the open by pid, and says the fal
 test('an addon built before the handoff still holds by pid', () => F.oldAddon(freshId()));
 test("rootHandoff reads the handle node-pty kept, and nothing else", () => F.reader(freshId()));
 
-// ---------------------------------------------------------------------------------------------
-// watchKillSweep: which promise is "this kill's sweep". Plain logic, a recording terminal.
-// ---------------------------------------------------------------------------------------------
-test("watchKillSweep gives the list promise the kill asked for, and nothing when it asked for none", () => {
-  const { watchKillSweep } = loadTs(PTYF);
-  assert.equal(watchKillSweep({}).started(), null, 'no agent (another node-pty): nothing to wait for');
-  assert.equal(watchKillSweep({ _agent: {} }).started(), null, 'no list helper: nothing to wait for');
-  const list = Promise.resolve([1]);
-  const calls = [];
-  const agent = { _getConsoleProcessList(...a) { calls.push([this, a]); return list; } };
-  const quiet = watchKillSweep({ _agent: agent });
-  assert.equal(quiet.started(), null, 'A KILL THAT ASKED FOR NO LIST HAS NO SWEEP');
-  const w = watchKillSweep({ _agent: agent });
-  const got = agent._getConsoleProcessList('x');
-  assert.equal(got, list, "node-pty gets its own promise back, so its kills chain on it first");
-  assert.deepEqual(calls, [[agent, ['x']]], 'the helper is called once, as the agent, with its arguments');
-  assert.equal(w.started(), list, 'THE SWEEP IS THE PROMISE THE KILL ASKED FOR');
-  const sync = { _getConsoleProcessList: () => [1] };
-  const s = watchKillSweep({ _agent: sync });
-  assert.deepEqual(sync._getConsoleProcessList(), [1]);
-  assert.equal(s.started(), null, 'a helper that returns no promise has nothing to wait for');
-});
+// watchKillSweep (PTY-HOLD-NODEPTY-HANDOFF follow-up) is retired with PTY-CONHOST-ORPHAN option A: on
+// the bundled OpenConsole node-pty's kill lists no console processes and kills nothing by pid, so
+// there is no sweep to wait for. test/pty-kill-pid-identity.test.cjs pins that (mutant D1).
 
 const MUTANTS = [
   { file: IDF, name: 'A2 a refused handoff holds nothing', edits: [['  if (!adopted) {\n    try { handle = addon.procOpen(pid); } catch { return null; }\n  }\n', '  if (!adopted) return null;\n']],
@@ -193,32 +178,120 @@ if (!WIN) {
   const HINT = 'Run `npm run postinstall` in this tree (npm install does): it patches node-pty and rebuilds it.';
   const builtCc = fs.readFileSync(path.join(NP, 'src', 'win', 'conpty.cc'), 'utf8');
   const handoffJs = fs.readFileSync(path.join(NP, 'lib', 'windowsPtyAgent.js'), 'utf8');
+  // PTY-NATURAL-EXIT-JOIN: the terminal, and the agent without the join's last edit, by their pinned
+  // edits taken back out (last edit first).
+  const unedit = (text, edits) => [...edits].reverse().reduce((s, [, before, after]) => s.replace(after, () => before), text);
+  const builtTerminal = fs.readFileSync(path.join(NP, 'lib', 'windowsTerminal.js'), 'utf8');
+  const pristineTerminal = unedit(builtTerminal, pins.TERMINAL_JS_EDITS);
+  const preJoinJs = unedit(handoffJs, pins.AGENT_JS_JOIN_EDITS);
   // The patch, undone by its own words: everything from its comment to the watcher's start, and the
   // property it sets; in the JS, its two lines.
-  const race922Cc = builtCc
+  // PTY-CONHOST-LEAK-NATIVE: the close on exit is the last stage; taken back out by its pinned
+  // edits, the source is the handoff form.
+  const handoffCc = pins.CONPTY_CC_CLOSE_EDITS.reduce((s, [, before, after]) => s.replace(after, () => before), builtCc);
+  const race922Cc = handoffCc
     .replace(/ {2}\/\/ GUPPY PTY-HOLD-NODEPTY-HANDOFF[\s\S]*?\n\n( {2}SetupExitCallback\(env, exitCallback, handle\);\n)/, '$1')
     .replace('  if (!rootHandle.IsUndefined()) {\n    marshal.Set("rootHandle", rootHandle);\n  }\n', '');
-  const pristineJs = handoffJs.split('\n').filter((l) => !/GUPPY PTY-HOLD-NODEPTY-HANDOFF|this\._rootHandle = connect\.rootHandle;/.test(l)).join('\n');
+  // NODEPTY-PACKAGED-PROOF: the loader, and the same undone by its own words.
+  const builtUtils = fs.readFileSync(path.join(NP, 'lib', 'utils.js'), 'utf8');
+  const pristineUtils = builtUtils
+    .replace(/ {4}\/\/ GUPPY NODEPTY-PACKAGED-PROOF[\s\S]*?\n {4}if \(guppyBuiltOnly\) \{\n[^\n]*\n {4}\}\n/, '')
+    .replace(/ {4}if \(guppyBuiltOnly\) \{\n {8}throw new Error\("Guppy: [^\n]*\n {4}\}\n/, '');
+  // (PTY-CONHOST-LEAK-NATIVE added the bundled-host exit block; it is taken out whole, by its own words.)
+  // (And the close-not-started report: its argument in two places and the block that reads it.)
+  const pristineJs = preJoinJs.replace(/ {8}else \{\n {12}\/\/ GUPPY PTY-CONHOST-LEAK-NATIVE[\s\S]*?\n {8}\}\n/, '')
+    .replace('function (c, guppyCloseUnstarted) { return _this._$onProcessExit(c, guppyCloseUnstarted); }', 'function (c) { return _this._$onProcessExit(c); }')
+    .replace('function (exitCode, guppyCloseUnstarted) {', 'function (exitCode) {')
+    .replace(/ {8}\/\/ GUPPY PTY-CONHOST-LEAK-NATIVE \(tools\/patch-node-pty-root-handle\.cjs\): the output worker[\s\S]*?\n {8}if \(guppyCloseUnstarted === true\) \{\n[^\n]*\n {8}\}\n/, '').split('\n').filter((l) => !/GUPPY PTY-HOLD-NODEPTY-HANDOFF|this\._rootHandle = connect\.rootHandle;/.test(l)).join('\n');
 
-  const tree = (cc, js, { version = pins.NODE_PTY_VERSION } = {}) => {
+  // PTY-EARLY-KILL-EPIPE-108: the output worker, and the same with the pinned edits taken back out.
+  const builtWorker = fs.readFileSync(path.join(NP, 'lib', 'worker', 'conoutSocketWorker.js'), 'utf8');
+  const pristineWorker = pins.WORKER_JS_EDITS.reduce((s, [, before, after]) => s.replace(after, () => before), builtWorker);
+
+  const tree = (cc, js, { version = pins.NODE_PTY_VERSION, utils = pristineUtils, worker = pristineWorker, terminal = pristineTerminal } = {}) => {
     const dir = tempDir('phnh-tree-');
     fs.mkdirSync(path.join(dir, 'src', 'win'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'node-pty', version }));
     fs.writeFileSync(path.join(dir, 'src', 'win', 'conpty.cc'), cc);
     fs.writeFileSync(path.join(dir, 'lib', 'windowsPtyAgent.js'), js);
+    fs.writeFileSync(path.join(dir, 'lib', 'utils.js'), utils);
+    fs.mkdirSync(path.join(dir, 'lib', 'worker'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'lib', 'worker', 'conoutSocketWorker.js'), worker);
+    fs.writeFileSync(path.join(dir, 'lib', 'windowsTerminal.js'), terminal);
     return dir;
   };
-  const shas = (dir) => [sha(fs.readFileSync(path.join(dir, 'src', 'win', 'conpty.cc'))), sha(fs.readFileSync(path.join(dir, 'lib', 'windowsPtyAgent.js')))];
+  const shas = (dir) => [['src', 'win', 'conpty.cc'], ['lib', 'windowsPtyAgent.js'], ['lib', 'utils.js'], ['lib', 'worker', 'conoutSocketWorker.js'], ['lib', 'windowsTerminal.js']].map((rel) => sha(fs.readFileSync(path.join(dir, ...rel))));
+  const DONE = [pins.CONPTY_CC_BUILT_SHA256, pins.AGENT_JS_HANDOFF_SHA256, pins.UTILS_JS_BUILT_ONLY_SHA256, pins.WORKER_JS_QUIET_SHA256, pins.TERMINAL_JS_JOIN_SHA256];
   const run = (tool, dir, ...args) => spawnSync(process.execPath, [tool, '--root', dir, ...args], { encoding: 'utf8' });
 
   test('PINS: the installed node-pty is the patched one, and the patch is only its own lines', () => {
     assert.equal(sha(builtCc), pins.CONPTY_CC_BUILT_SHA256, `conpty.cc is not the pinned handoff source. ${HINT}`);
     assert.equal(sha(handoffJs), pins.AGENT_JS_HANDOFF_SHA256, `windowsPtyAgent.js is not the pinned handoff form. ${HINT}`);
+    assert.equal(sha(handoffCc), pins.CONPTY_CC_HANDOFF_SHA256, 'conpty.cc without the close-on-exit edits is the handoff form, byte for byte');
     assert.equal(sha(race922Cc), pins.CONPTY_CC_PATCHED_SHA256, 'conpty.cc without the handoff lines is the #922 form, byte for byte');
     assert.equal(sha(pristineJs), pins.AGENT_JS_PRISTINE_SHA256, 'windowsPtyAgent.js without the handoff lines is pristine 1.1.0, byte for byte');
+    assert.equal(sha(builtUtils), pins.UTILS_JS_BUILT_ONLY_SHA256, `lib/utils.js is not the pinned built-only loader. ${HINT}`);
+    assert.equal(sha(pristineUtils), pins.UTILS_JS_PRISTINE_SHA256, 'utils.js without the loader lines is pristine 1.1.0, byte for byte');
+    assert.equal(sha(builtWorker), pins.WORKER_JS_QUIET_SHA256, `lib/worker/conoutSocketWorker.js is not the pinned worker with the socket error listeners. ${HINT}`);
+    assert.equal(sha(pristineWorker), pins.WORKER_JS_PRISTINE_SHA256, 'the worker without the pinned edits is pristine 1.1.0, byte for byte');
+    // PTY-NATURAL-EXIT-JOIN: the terminal reports a natural exit only once both the output close and
+    // the exit code have arrived; the agent's report runs the exit the close left for it.
+    assert.equal(sha(builtTerminal), pins.TERMINAL_JS_JOIN_SHA256, `lib/windowsTerminal.js is not the pinned natural-exit join form. ${HINT}`);
+    assert.equal(sha(pristineTerminal), pins.TERMINAL_JS_PRISTINE_SHA256, 'windowsTerminal.js without the join edits is pristine 1.1.0, byte for byte');
+    assert.equal(sha(preJoinJs), pins.AGENT_JS_PRE_JOIN_SHA256, 'windowsPtyAgent.js without the join edit is the form before the join, byte for byte');
+    for (const [text, edits] of [[handoffJs, pins.AGENT_JS_JOIN_EDITS], [builtTerminal, pins.TERMINAL_JS_EDITS]]) {
+      for (const [label, before, after] of edits) {
+        assert.equal(text.split(after).length, 2, `the join edit is in the file once: ${label}`);
+        assert.notEqual(before, after, label);
+      }
+    }
+    // The proof that the report is coming: ConPTY, no code yet, a positive root pid, and signal 0 says ESRCH.
+    const proof = builtTerminal.slice(builtTerminal.indexOf('function guppyExitReportComing(agent) {'), builtTerminal.indexOf('\n}\n', builtTerminal.indexOf('function guppyExitReportComing(agent) {')));
+    for (const s of ['agent._useConpty !== true', 'agent._exitCode !== undefined', 'Number.isInteger(pid) || pid <= 0', 'process.kill(pid, 0);', "return !!e && e.code === 'ESRCH';"]) assert.ok(proof.includes(s), `THE DEFERRAL NEEDS PROOF THAT THE REPORT IS COMING: ${s}`);
+    assert.doesNotMatch(proof, /setTimeout|setInterval|setImmediate|nextTick/, 'NO TIMER: the report is waited for, never polled');
+    assert.match(builtTerminal, /RESIDUALS[\s\S]*exit code 259[\s\S]*EPERM[\s\S]*winpty[\s\S]*napi_closing/, 'the comment names the residuals (259, EPERM, winpty, napi_closing)');
+    // The close: deferred, it calls neither emit nor _close(); otherwise it emits and closes as before.
+    const close = builtTerminal.slice(builtTerminal.indexOf("_this._socket.on('close', function () {"), builtTerminal.indexOf('            });\n', builtTerminal.indexOf("_this._socket.on('close', function () {")));
+    const deferred = close.slice(close.indexOf('if (guppyExitReportComing(guppyAgent)) {'), close.indexOf('                    return;\n'));
+    assert.match(deferred, /^if \(guppyExitReportComing\(guppyAgent\)\) \{\n {20}guppyAgent\._guppyPendingExit = function \(\) \{\n {24}_this\.emit\('exit', _this\._agent\.exitCode\);\n {24}_this\._close\(\);\n {20}\};\n$/, 'THE DEFERRED CLOSE ONLY LEAVES THE EXIT FOR THE REPORT: neither emit nor _close() at the close');
+    assert.match(close, /\n {16}\}\n {16}_this\.emit\('exit', _this\._agent\.exitCode\);\n {16}_this\._close\(\);\n$/, 'otherwise the close emits and closes, as before');
+    // The report: the code is set first, and the pending exit is cleared before it runs, as the last step.
+    const report = handoffJs.slice(handoffJs.indexOf('_$onProcessExit = function (exitCode, guppyCloseUnstarted) {'), handoffJs.indexOf('WindowsPtyAgent.prototype._flushDataAndCleanUp = function () {'));
+    assert.match(report, /^_\$onProcessExit = function \(exitCode, guppyCloseUnstarted\) \{\n {8}var _this = this;\n {8}this\._exitCode = exitCode;\n/, 'the code is set first');
+    assert.match(report, /\n {8}var guppyPendingExit = this\._guppyPendingExit;\n {8}this\._guppyPendingExit = undefined;\n {8}if \(typeof guppyPendingExit === 'function'\) \{\n {12}guppyPendingExit\(\);\n {8}\}\n {4}\};\n {4}$/, 'THE REPORT RUNS THE PENDING EXIT AS ITS LAST STEP, CLEARED BEFORE IT RUNS');
     assert.ok(pins.hasHandoffImports(CONPTY_NODE), `THE BINARY IS NOT BUILT FROM THE HANDOFF SOURCE: conpty.node does not import DuplicateHandle. ${HINT}`);
     assert.ok(pins.hasMutexImports(CONPTY_NODE), 'and it still carries #922');
+    // PTY-CONHOST-LEAK-NATIVE: the binary, the loaded module and the source all carry the close.
+    assert.ok(pins.hasCloseMarker(CONPTY_NODE), `THE BINARY DOES NOT CLOSE AN ENDED TERMINAL'S PSEUDOCONSOLE: conpty.node does not carry ${pins.CLOSE_MARKER}. ${HINT}`);
+    assert.equal(require(CONPTY_NODE)[pins.CLOSE_MARKER], true, `the loaded module exports ${pins.CLOSE_MARKER} on this runtime (${process.versions.electron ? 'Electron' : 'Node'})`);
+    for (const [label, before, after] of pins.CONPTY_CC_CLOSE_EDITS) {
+      assert.equal(builtCc.split(after).length, 2, `the close-on-exit edit is in the source once: ${label}`);
+      assert.notEqual(before, after, label);
+    }
+    // The exit thread: take the pseudoconsole under the lock, start the close thread PARKED on its
+    // event, report the exit, release the callback function, and only then let the close go, on
+    // that detached thread (the close can block for ever).
+    const thread = builtCc.slice(builtCc.indexOf('    WaitForSingleObject(baton->hShell, INFINITE);'), builtCc.indexOf('Napi::Error errorWithCode('));
+    const order = ['std::lock_guard<std::mutex> lock(g_ptyHandlesMutex);', 'if (!baton->guppyHpcClosed) {', 'guppyHpc = baton->hpc;', 'baton->guppyHpcClosed = true;',
+      'std::erase_if(ptyHandles', '    }\n    // GUPPY', '      try {\n', 'guppyGo = CreateEventW(nullptr, TRUE, FALSE, nullptr);', 'std::thread([guppyHpc, guppyUseConptyDll, guppyGo] {\n',
+      'WaitForSingleObject(guppyGo, INFINITE);', 'GuppyClosePseudoConsole(guppyHpc, guppyUseConptyDll);', '}).detach();\n      } catch (...) {\n', 'exit_event->guppy_close_unstarted = true;\n      }\n    }\n\n',
+      'tsfn.BlockingCall(exit_event, callback);', 'tsfn.Release()', 'ThreadSafeFunction.BlockingCall() failed");\n    }\n', 'if (guppyGo != nullptr) {\n      SetEvent(guppyGo);\n    }\n'].map((s) => thread.indexOf(s));
+    assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `THE EXIT THREAD TAKES THE PSEUDOCONSOLE UNDER THE LOCK AND HAS IT CLOSED AFTER THE LOCK, AFTER THE EXIT IS REPORTED AND AFTER THE CALLBACK IS RELEASED, ON A DETACHED THREAD: ${order}`);
+    assert.equal(thread.split('GuppyClosePseudoConsole(').length, 2, 'the exit thread closes in one place: never on the thread the finalizer joins');
+    assert.equal(thread.split('SetEvent(guppyGo)').length, 2, 'the close is let go in one place, after the release');
+    // A thread that cannot start throws on the exit thread, where nothing else would catch it
+    // (std::terminate: the app gone). The start is inside the try. The handler leaves the
+    // pseudoconsole open (the leak this edit removed, never a crash) and says so in the exit
+    // report, and the agent then ends the output worker, which would wait for the close for ever.
+    assert.equal(thread.split('std::thread(').length, 2, 'the exit thread starts one thread');
+    assert.equal(thread.split('try {').length, 2, 'under one try');
+    assert.equal(thread.split('catch (...)').length, 2, 'A CLOSE THREAD THAT CANNOT START IS CAUGHT, WHATEVER IT THROWS');
+    assert.equal(builtCc.split('Napi::Boolean::New(env, exit_event->guppy_close_unstarted)').length, 2, 'THE EXIT REPORT SAYS WHEN THE CLOSE WAS NOT STARTED');
+    assert.match(handoffJs, /_\$onProcessExit = function \(exitCode, guppyCloseUnstarted\) \{\n {8}var _this = this;\n {8}this\._exitCode = exitCode;\n(?: {8}\/\/[^\n]*\n)+ {8}if \(guppyCloseUnstarted === true\) \{\n {12}this\._conoutSocketWorker\.dispose\(\);\n {8}\}\n/, 'THE AGENT ENDS THE OUTPUT WORKER WHEN THE CLOSE WAS NOT STARTED');
+    assert.match(handoffJs, /function \(c, guppyCloseUnstarted\) \{ return _this\._\$onProcessExit\(c, guppyCloseUnstarted\); \}/, 'and the report reaches the handler');
+    assert.equal(builtCc.split('pfnClosePseudoConsole(handle->hpc);').length, 2, 'kill closes in one place');
+    assert.match(builtCc, /if \(pfnClosePseudoConsole && !handle->guppyHpcClosed\)\n {6}\{\n {8}handle->guppyHpcClosed = true;\n {8}pfnClosePseudoConsole\(handle->hpc\);/, 'A PSEUDOCONSOLE IS CLOSED ONCE: kill closes only one the exit thread has not taken, and says so');
     // The duplicate is made before the thread that can close the original exists, with query rights only.
     const dup = builtCc.indexOf('DuplicateHandle(GetCurrentProcess(), piClient.hProcess');
     const watcher = builtCc.indexOf('  SetupExitCallback(env, exitCallback, handle);');
@@ -231,31 +304,58 @@ if (!WIN) {
     const dir = tree(race922Cc, pristineJs);
     const check0 = run(TOOL, dir, '--check');
     assert.equal(check0.status, 1, '--check fails on an unpatched tree');
-    assert.deepEqual(shas(dir), [pins.CONPTY_CC_PATCHED_SHA256, pins.AGENT_JS_PRISTINE_SHA256], '--check changes nothing');
+    assert.deepEqual(shas(dir), [pins.CONPTY_CC_PATCHED_SHA256, pins.AGENT_JS_PRISTINE_SHA256, pins.UTILS_JS_PRISTINE_SHA256, pins.WORKER_JS_PRISTINE_SHA256, pins.TERMINAL_JS_PRISTINE_SHA256], '--check changes nothing');
     const first = run(TOOL, dir);
     assert.equal(first.status, 0, first.stderr);
-    assert.match(first.stdout, /applied the root-handle handoff to node-pty 1\.1\.0 \(2 file\(s\)\)/);
-    assert.deepEqual(shas(dir), [pins.CONPTY_CC_BUILT_SHA256, pins.AGENT_JS_HANDOFF_SHA256], 'both files are the pinned forms');
+    assert.match(first.stdout, /applied the root-handle handoff to node-pty 1\.1\.0 \(5 file\(s\)\)/);
+    assert.deepEqual(shas(dir), DONE, 'all five files are the pinned forms');
     const again = run(TOOL, dir);
     assert.equal(again.status, 0, again.stderr);
     assert.match(again.stdout, /already applied/);
-    assert.deepEqual(shas(dir), [pins.CONPTY_CC_BUILT_SHA256, pins.AGENT_JS_HANDOFF_SHA256], 'a second run changes nothing');
+    assert.deepEqual(shas(dir), DONE, 'a second run changes nothing');
     const check1 = run(TOOL, dir, '--check');
     assert.equal(check1.status, 0, check1.stderr);
     // npm rebuild / a second postinstall: the #922 tool meets the handoff source and leaves it.
     const race = run(RACE_TOOL, dir);
     assert.equal(race.status, 0, `THE #922 TOOL MUST ACCEPT THE HANDOFF SOURCE (a second postinstall): ${race.stderr}`);
-    assert.deepEqual(shas(dir), [pins.CONPTY_CC_BUILT_SHA256, pins.AGENT_JS_HANDOFF_SHA256]);
+    assert.deepEqual(shas(dir), DONE);
     // A tree with one file done (an interrupted run) is finished, not refused.
     const half = tree(builtCc, pristineJs);
     assert.equal(run(TOOL, half).status, 0);
-    assert.deepEqual(shas(half), [pins.CONPTY_CC_BUILT_SHA256, pins.AGENT_JS_HANDOFF_SHA256]);
+    assert.deepEqual(shas(half), DONE);
+    // A tree from before NODEPTY-PACKAGED-PROOF (the handoff applied, the loader not) is finished too.
+    const older = tree(builtCc, preJoinJs);
+    const olderRun = run(TOOL, older);
+    assert.match(olderRun.stdout, /\(4 file\(s\)\)/, olderRun.stderr);
+    assert.deepEqual(shas(older), DONE);
+    // A tree from before PTY-CONHOST-LEAK-NATIVE (everything applied but the close on exit): only
+    // conpty.cc changes, and the #922 tool leaves the handoff form alone on the way.
+    const beforeClose = tree(handoffCc, preJoinJs, { utils: builtUtils, worker: builtWorker });
+    assert.equal(run(RACE_TOOL, beforeClose).status, 0, 'THE #922 TOOL MUST ACCEPT THE HANDOFF FORM (an upgrade of an installed tree)');
+    assert.equal(shas(beforeClose)[0], pins.CONPTY_CC_HANDOFF_SHA256);
+    const beforeCloseRun = run(TOOL, beforeClose);
+    assert.match(beforeCloseRun.stdout, /\(3 file\(s\)\)/, beforeCloseRun.stderr);
+    assert.deepEqual(shas(beforeClose), DONE, 'A TREE WITH THE HANDOFF BUT NOT THE CLOSE IS UPGRADED TO THE BUILT FORM');
+    // And a tree from before PTY-EARLY-KILL-EPIPE-108 (only the output worker is still pristine).
+    const before108 = tree(builtCc, preJoinJs, { utils: builtUtils });
+    const before108Run = run(TOOL, before108);
+    assert.match(before108Run.stdout, /\(3 file\(s\)\)/, before108Run.stderr);
+    assert.deepEqual(shas(before108), DONE);
+    // And a tree from before PTY-NATURAL-EXIT-JOIN: the agent takes its last edit, the terminal both.
+    const beforeJoin = tree(builtCc, preJoinJs, { utils: builtUtils, worker: builtWorker });
+    const beforeJoinRun = run(TOOL, beforeJoin);
+    assert.match(beforeJoinRun.stdout, /\(2 file\(s\)\)/, beforeJoinRun.stderr);
+    assert.deepEqual(shas(beforeJoin), DONE, 'A TREE FROM BEFORE THE JOIN IS UPGRADED');
   });
 
-  test('TOOL: --check fails when either file alone is unpatched, and names it (Jim T4)', () => {
+  test('TOOL: --check fails when any one file alone is unpatched, and names it (Jim T4)', () => {
     const cases = [
-      ['only lib/windowsPtyAgent.js unpatched', tree(builtCc, pristineJs), /windowsPtyAgent\.js is not the pinned root-handle form/],
-      ['only src/win/conpty.cc unpatched', tree(race922Cc, handoffJs), /conpty\.cc is not the pinned root-handle form/]
+      ['only lib/windowsPtyAgent.js unpatched', tree(builtCc, pristineJs, { utils: builtUtils, worker: builtWorker, terminal: builtTerminal }), /windowsPtyAgent\.js is not the pinned root-handle form/],
+      ['only src/win/conpty.cc unpatched', tree(race922Cc, handoffJs, { utils: builtUtils, worker: builtWorker, terminal: builtTerminal }), /conpty\.cc is not the pinned root-handle form/],
+      ['only the close on exit missing from src/win/conpty.cc (A MISSED POSTINSTALL: the console hosts leak again)', tree(handoffCc, handoffJs, { utils: builtUtils, worker: builtWorker, terminal: builtTerminal }), /conpty\.cc is not the pinned root-handle form/],
+      ['only lib/utils.js unpatched (the prebuilt fallback is back)', tree(builtCc, handoffJs, { worker: builtWorker, terminal: builtTerminal }), /utils\.js is not the pinned root-handle form/],
+      ['only lib/worker/conoutSocketWorker.js unpatched (A MISSED POSTINSTALL: the EPIPE is back)', tree(builtCc, handoffJs, { utils: builtUtils, terminal: builtTerminal }), /conoutSocketWorker\.js is not the pinned root-handle form/],
+      ['only lib/windowsTerminal.js unpatched (A MISSED POSTINSTALL: a natural exit loses its code)', tree(builtCc, handoffJs, { utils: builtUtils, worker: builtWorker }), /windowsTerminal\.js is not the pinned root-handle form/]
     ];
     for (const [name, dir, why] of cases) {
       const before = shas(dir);
@@ -273,6 +373,9 @@ if (!WIN) {
       ['conpty.cc not the #922 form', tree(pristineCcLike, pristineJs), [], /conpty\.cc is neither the #922-patched form/],
       ['conpty.cc with CRLF', tree(race922Cc.replace(/\n/g, '\r\n'), pristineJs), [], /conpty\.cc is neither/],
       ['windowsPtyAgent.js changed', tree(race922Cc, pristineJs.replace('_innerPid', '_innerPidX')), [], /windowsPtyAgent\.js is neither pristine 1\.1\.0/],
+      ['utils.js changed', tree(race922Cc, pristineJs, { utils: pristineUtils.replace('Check build, debug', 'Check  build, debug') }), [], /utils\.js is neither pristine 1\.1\.0/],
+      ['the output worker changed', tree(race922Cc, pristineJs, { worker: pristineWorker.replace('workerSocket', 'workerSocketX') }), [], /conoutSocketWorker\.js is neither pristine 1\.1\.0/],
+      ['windowsTerminal.js changed', tree(race922Cc, pristineJs, { terminal: pristineTerminal.replace('DEFAULT_NAME', 'DEFAULT_NAMEX') }), [], /windowsTerminal\.js is neither pristine 1\.1\.0/],
       ['another node-pty', tree(race922Cc, pristineJs, { version: '1.2.0' }), [], /node-pty 1\.1\.0 required, got 1\.2\.0/],
       ['an unknown argument', tree(race922Cc, pristineJs), ['--help'], /unknown argument "--help"/],
       ['--root without a value', tree(race922Cc, pristineJs), ['--root'], /unknown argument "--root"/]
@@ -297,7 +400,19 @@ if (!WIN) {
     const record = fs.readFileSync(path.join(ROOT, 'tools', 'record-node-pty-race-fix.cjs'), 'utf8');
     assert.match(record, /CONPTY_CC_BUILT_SHA256/, 'the record refuses a source without the handoff');
     assert.match(record, /hasHandoffImports/, 'and a binary without it');
+    assert.match(record, /if \(!binaries\.every\(pins\.hasCloseMarker\)\) fail\(/, 'and a binary that does not close an ended terminal (PTY-CONHOST-LEAK-NATIVE)');
+    assert.match(record, /if \(terminalSha256 !== pins\.TERMINAL_JS_JOIN_SHA256\) fail\(/, 'and a windowsTerminal.js without the natural-exit join (PTY-NATURAL-EXIT-JOIN)');
   });
+
+  /** The binary with every copy of the close-on-exit name spoiled: it parses, and does not say it closes. */
+  const noCloseMarker = (bin) => {
+    const out = Buffer.from(bin);
+    const name = Buffer.from(pins.CLOSE_MARKER, 'latin1');
+    let n = 0;
+    for (let at = out.indexOf(name); at >= 0; at = out.indexOf(name, at + 1)) { out[at] = 'X'.charCodeAt(0); n += 1; }
+    assert.ok(n > 0, 'the close-on-exit name is in the binary');
+    return out;
+  };
 
   test('MARKERS: the release markers fail a build without the handoff', () => {
     const bin = fs.readFileSync(CONPTY_NODE);
@@ -305,7 +420,8 @@ if (!WIN) {
     assert.ok(at > 0, 'the import name is in the binary');
     const without = Buffer.from(bin);
     without[at] = 'X'.charCodeAt(0);   // a binary that imports "XuplicateHandle": parses, lacks the call
-    const fake = ({ binary = bin, record = sha(binary), js = handoffJs, marker = true }) => {
+    const withoutClose = noCloseMarker(bin);
+    const fake = ({ binary = bin, record = sha(binary), js = handoffJs, utils = builtUtils, worker = builtWorker, terminal = builtTerminal, marker = true }) => {
       const dir = tempDir('phnh-markers-');
       const np = path.join(dir, 'node-pty');
       fs.mkdirSync(path.join(np, 'build', 'Release'), { recursive: true });
@@ -313,18 +429,347 @@ if (!WIN) {
       fs.writeFileSync(path.join(np, 'package.json'), JSON.stringify({ name: 'node-pty', version: pins.NODE_PTY_VERSION }));
       fs.writeFileSync(path.join(np, 'build', 'Release', 'conpty.node'), binary);
       fs.writeFileSync(path.join(np, 'lib', 'windowsPtyAgent.js'), js);
+      fs.writeFileSync(path.join(np, 'lib', 'utils.js'), utils);
+      fs.mkdirSync(path.join(np, 'lib', 'worker'), { recursive: true });
+      fs.writeFileSync(path.join(np, 'lib', 'worker', 'conoutSocketWorker.js'), worker);
+      fs.writeFileSync(path.join(np, 'lib', 'windowsTerminal.js'), terminal);
       if (marker) fs.writeFileSync(path.join(np, pins.MARKER_FILE), JSON.stringify({ version: pins.NODE_PTY_VERSION, sourceSha256: pins.CONPTY_CC_BUILT_SHA256, files: { 'build/Release/conpty.node': { sha256: record } } }));
       const out = spawnSync(process.execPath, [MARKERS, dir, path.join(dir, 'models')], { encoding: 'utf8' }).stdout.split(/\r?\n/);
       const of = (label) => (out.find((l) => l.endsWith(label)) || '').slice(0, 5).trim();
-      return [of('conpty.node built with the root-handle handoff'), of('windowsPtyAgent.js keeps the root handle')];
+      return [of('conpty.node built with the root-handle handoff'), of('windowsPtyAgent.js keeps the root handle'), of('node-pty loader takes built binaries only'), of('node-pty output worker handles socket errors'),
+        of('conpty.node closes the pseudoconsole of an ended terminal'), of('windowsTerminal.js reports a natural exit with its code')];
     };
     assert.equal(pins.hasHandoffImports(CONPTY_NODE), true);
-    assert.deepEqual(fake({}), ['OK', 'OK'], 'the installed build passes both');
-    assert.deepEqual(fake({ binary: without }), ['FAIL', 'OK'], 'A BINARY WITHOUT DuplicateHandle FAILS, even with a matching record');
-    assert.deepEqual(fake({ record: '0'.repeat(64) }), ['FAIL', 'OK'], 'a binary that is not the recorded one fails');
-    assert.deepEqual(fake({ marker: false }), ['FAIL', 'OK'], 'no record fails');
-    assert.deepEqual(fake({ js: pristineJs }), ['OK', 'FAIL'], 'A windowsPtyAgent.js THAT DROPS THE HANDLE FAILS');
-    assert.match(fs.readFileSync(MARKERS, 'utf8'), /Prints ALL 15 MARKERS OK/);
+    assert.deepEqual(fake({}), ['OK', 'OK', 'OK', 'OK', 'OK', 'OK'], 'the installed build passes all six');
+    assert.deepEqual(fake({ binary: without }), ['FAIL', 'OK', 'OK', 'OK', 'OK', 'OK'], 'A BINARY WITHOUT DuplicateHandle FAILS, even with a matching record');
+    assert.deepEqual(fake({ binary: withoutClose }), ['OK', 'OK', 'OK', 'OK', 'FAIL', 'OK'], 'A BINARY THAT DOES NOT CLOSE AN ENDED TERMINAL FAILS, even with a matching record (marker 18)');
+    assert.deepEqual(fake({ record: '0'.repeat(64) }), ['FAIL', 'OK', 'OK', 'OK', 'FAIL', 'OK'], 'a binary that is not the recorded one fails');
+    assert.deepEqual(fake({ marker: false }), ['FAIL', 'OK', 'OK', 'OK', 'FAIL', 'OK'], 'no record fails');
+    assert.deepEqual(fake({ js: pristineJs }), ['OK', 'FAIL', 'OK', 'OK', 'OK', 'OK'], 'A windowsPtyAgent.js THAT DROPS THE HANDLE FAILS');
+    assert.deepEqual(fake({ utils: pristineUtils }), ['OK', 'OK', 'FAIL', 'OK', 'OK', 'OK'], 'A LOADER THAT FALLS BACK TO THE PREBUILT BINARY FAILS');
+    assert.deepEqual(fake({ worker: pristineWorker }), ['OK', 'OK', 'OK', 'FAIL', 'OK', 'OK'], 'AN OUTPUT WORKER WITHOUT THE ERROR LISTENERS FAILS (marker 17)');
+    assert.deepEqual(fake({ terminal: pristineTerminal }), ['OK', 'OK', 'OK', 'OK', 'OK', 'FAIL'], 'A windowsTerminal.js WITHOUT THE JOIN FAILS (marker 19)');
+    assert.match(fs.readFileSync(MARKERS, 'utf8'), /Prints ALL 19 MARKERS OK/);
+  });
+
+  // ---- NODEPTY-PACKAGED-PROOF: the packaged check, and the loader ---------------------------
+  // A packaged app in a temp dir: resources/app.asar (an index only, written by hand) and
+  // resources/app.asar.unpacked/node_modules/node-pty with the installed build's own files.
+  const CHECKER = path.join(ROOT, 'tools', 'check-packaged-node-pty.cjs');
+  const NPP = 'node_modules/node-pty';
+  const conptyBin = fs.readFileSync(CONPTY_NODE);
+  // PTY-CONHOST-ORPHAN (option A): the staged OpenConsole pair the app ships beside conpty.node.
+  const OC_DIR = path.join(path.dirname(CONPTY_NODE), 'conpty');
+  const ocPair = { 'conpty.dll': fs.readFileSync(path.join(OC_DIR, 'conpty.dll')), 'OpenConsole.exe': fs.readFileSync(path.join(OC_DIR, 'OpenConsole.exe')) };
+  const conptyWithout = (() => {
+    const b = Buffer.from(conptyBin);
+    b[b.indexOf(Buffer.from('DuplicateHandle\0', 'latin1'))] = 'X'.charCodeAt(0);
+    return b;
+  })();
+  const asarOf = (list) => {
+    const root = { files: {} };
+    for (const [p, unpacked] of list) {
+      const parts = p.split('/');
+      let node = root;
+      for (const part of parts.slice(0, -1)) { node.files[part] = node.files[part] || { files: {} }; node = node.files[part]; }
+      node.files[parts[parts.length - 1]] = unpacked ? { size: 1, unpacked: true } : { size: 1, offset: '0' };
+    }
+    const json = Buffer.from(JSON.stringify(root));
+    const head = Buffer.alloc(16);
+    [4, json.length + 8, json.length + 4, json.length].forEach((n, i) => head.writeUInt32LE(n, i * 4));
+    return Buffer.concat([head, json]);
+  };
+  /** extra: files on disk AND listed unpacked; diskOnly: on disk, not listed; asar(list): the list, a Buffer, or null for none. */
+  const packaged = ({ version = pins.NODE_PTY_VERSION, js = handoffJs, utils = builtUtils, worker = builtWorker, terminal = builtTerminal, binary = conptyBin, record = sha(binary), marker = true, cc = null, oc = ocPair, extra = [], diskOnly = [], asar = (l) => l } = {}) => {
+    const dir = tempDir('phnh-pkg-');
+    const resources = path.join(dir, 'resources');
+    const listed = [
+      [`${NPP}/package.json`, JSON.stringify({ name: 'node-pty', version })],
+      [`${NPP}/lib/windowsPtyAgent.js`, js],
+      [`${NPP}/lib/utils.js`, utils],
+      [`${NPP}/lib/worker/conoutSocketWorker.js`, worker],
+      [`${NPP}/lib/windowsTerminal.js`, terminal],
+      [`${NPP}/build/Release/conpty.node`, binary],
+      ...(marker ? [[`${NPP}/${pins.MARKER_FILE}`, JSON.stringify({ version: pins.NODE_PTY_VERSION, sourceSha256: pins.CONPTY_CC_BUILT_SHA256, files: { 'build/Release/conpty.node': { sha256: record } } })]] : []),
+      ...(cc === null ? [] : [[`${NPP}/src/win/conpty.cc`, cc]]),
+      ...Object.entries(oc).filter(([, bytes]) => bytes !== null).map(([n, bytes]) => [`${NPP}/build/Release/conpty/${n}`, bytes]),
+      ...extra
+    ];
+    for (const [rel, bytes] of [...listed, ...diskOnly]) {
+      const file = path.join(resources, 'app.asar.unpacked', ...rel.split('/'));
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, bytes);
+    }
+    const a = asar([['package.json', false], ['out/main/index.js', false], ...listed.map(([rel]) => [rel, true])]);
+    if (a !== null) fs.writeFileSync(path.join(resources, 'app.asar'), Buffer.isBuffer(a) ? a : asarOf(a));
+    return dir;
+  };
+  const failing = (mod, dir) => mod.inspect(dir).checks.map((c, i) => (c.ok ? null : i)).filter((i) => i !== null);
+  const whyOf = (mod, dir, i) => mod.inspect(dir).checks[i].why;
+  const stray = Buffer.from('a prebuilt binary');
+
+  const P = {
+    good(mod) {
+      const dir = packaged();
+      assert.deepEqual(mod.inspect(dir).checks.map((c) => c.ok), Array(12).fill(true), `a patched packaged app passes all 12: ${JSON.stringify(mod.inspect(dir).checks.filter((c) => !c.ok))}`);
+      assert.deepEqual(failing(mod, path.join(dir, 'resources')), [], 'the resources folder may be named instead');
+      assert.deepEqual(failing(mod, packaged({ cc: builtCc })), [], 'the patched source may ship');
+      assert.deepEqual(failing(mod, packaged({ extra: [[`${NPP}/prebuilds/darwin-arm64/pty.node`, stray]] })), [], 'a prebuilt binary of another platform is not the Windows fallback');
+    },
+    files(mod) {
+      assert.deepEqual(failing(mod, packaged({ version: '1.2.0' })), [0], 'another node-pty fails');
+      const agent = packaged({ js: pristineJs });
+      assert.deepEqual(failing(mod, agent), [1], 'AN UNPATCHED windowsPtyAgent.js FAILS THE PACKAGED CHECK');
+      assert.match(whyOf(mod, agent, 1), /UNPATCHED 1\.1\.0 file: rootHandle is dropped/);
+      const utils = packaged({ utils: pristineUtils });
+      assert.deepEqual(failing(mod, utils), [2], 'AN UNPATCHED LOADER FAILS THE PACKAGED CHECK');
+      assert.match(whyOf(mod, utils, 2), /UNPATCHED 1\.1\.0 loader: it falls back to prebuilds\/ silently/);
+      const cc = packaged({ cc: race922Cc });
+      assert.deepEqual(failing(mod, cc), [5], 'a shipped conpty.cc without the handoff fails');
+      assert.deepEqual(failing(mod, packaged({ cc: handoffCc })), [5], 'a shipped conpty.cc without the close on exit fails');
+      const worker = packaged({ worker: pristineWorker });
+      assert.deepEqual(failing(mod, worker), [8], 'AN UNPATCHED OUTPUT WORKER FAILS THE PACKAGED CHECK');
+      assert.match(whyOf(mod, worker, 8), /UNPATCHED 1\.1\.0 worker: a destroyed data socket throws EPIPE in the main process/);
+      const noWorker = packaged({ asar: (l) => l.filter(([p]) => p !== `${NPP}/lib/worker/conoutSocketWorker.js`) });
+      assert.deepEqual(failing(mod, noWorker), [7], 'an archive that does not list the worker fails');
+      assert.match(whyOf(mod, noWorker, 7), /does not list node_modules\/node-pty\/lib\/worker\/conoutSocketWorker\.js/);
+      // PTY-NATURAL-EXIT-JOIN: the terminal that waits for the exit code.
+      const terminal = packaged({ terminal: pristineTerminal });
+      assert.deepEqual(failing(mod, terminal), [11], 'AN UNPATCHED windowsTerminal.js FAILS THE PACKAGED CHECK');
+      assert.match(whyOf(mod, terminal, 11), /UNPATCHED 1\.1\.0 file: a natural exit can be reported with an undefined code/);
+      const noTerminal = packaged({ asar: (l) => l.filter(([p]) => p !== `${NPP}/lib/windowsTerminal.js`) });
+      assert.deepEqual(failing(mod, noTerminal), [7], 'AN ARCHIVE THAT DOES NOT LIST windowsTerminal.js FAILS');
+      assert.match(whyOf(mod, noTerminal, 7), /does not list node_modules\/node-pty\/lib\/windowsTerminal\.js/);
+      // PTY-CONHOST-ORPHAN (option A): every PTY starts on the bundled OpenConsole; without the pair none starts.
+      const noHost = packaged({ oc: { ...ocPair, 'OpenConsole.exe': null } });
+      assert.deepEqual(failing(mod, noHost), [7, 10], 'A PACKAGED APP WITHOUT OpenConsole.exe FAILS (on disk, and in the archive)');
+      assert.match(whyOf(mod, noHost, 10), /build\/Release\/conpty\/OpenConsole\.exe is missing: every PTY fails to start/);
+      assert.match(whyOf(mod, noHost, 7), /does not list node_modules\/node-pty\/build\/Release\/conpty\/OpenConsole\.exe/);
+      const otherHost = packaged({ oc: { ...ocPair, 'OpenConsole.exe': Buffer.concat([ocPair['OpenConsole.exe'], Buffer.from('x')]) } });
+      assert.deepEqual(failing(mod, otherHost), [10], 'AN OpenConsole THAT IS NOT THE PINNED BUILD FAILS');
+      assert.match(whyOf(mod, otherHost, 10), /OpenConsole\.exe [0-9a-f]{12}, not a pinned pair of one arch/);
+      const mixed = packaged({ oc: { ...ocPair, 'conpty.dll': Buffer.concat([ocPair['conpty.dll'], Buffer.from('x')]) } });
+      assert.deepEqual(failing(mod, mixed), [10], 'A conpty.dll THAT IS NOT THE PINNED BUILD FAILS, with the pinned OpenConsole.exe');
+      assert.deepEqual(failing(mod, packaged({ oc: { ...ocPair, 'conpty.dll': null } })), [7, 10], 'a packaged app without conpty.dll fails');
+    },
+    binary(mod) {
+      const wrong = packaged({ record: '0'.repeat(64) });
+      assert.deepEqual(failing(mod, wrong), [3], 'A BINARY THAT IS NOT THE RECORDED BUILD FAILS');
+      assert.match(whyOf(mod, wrong, 3), /the record says 000000000000/);
+      const none = packaged({ marker: false });
+      assert.deepEqual(failing(mod, none), [3], 'no record fails');
+      assert.match(whyOf(mod, none, 3), /missing or unreadable/);
+      const without = packaged({ binary: conptyWithout });
+      assert.deepEqual(failing(mod, without), [4], 'A BINARY WITHOUT DuplicateHandle FAILS, even with a matching record');
+      assert.match(whyOf(mod, without, 4), /does not import KERNEL32\.DLL!DuplicateHandle: it was not built from the patched source/);
+      const noClose = packaged({ binary: noCloseMarker(conptyBin) });
+      assert.deepEqual(failing(mod, noClose), [9], 'A BINARY WITHOUT THE CLOSE ON EXIT FAILS THE PACKAGED CHECK, even with a matching record');
+      assert.match(whyOf(mod, noClose, 9), /it does not carry guppyClosesPseudoConsoleOnExit: every ended terminal would keep its console host until the app quits/);
+    },
+    strays(mod) {
+      const shipped = packaged({ extra: [[`${NPP}/prebuilds/win32-x64/conpty.node`, stray]] });
+      assert.deepEqual(failing(mod, shipped), [6, 7], 'A PREBUILT WINDOWS BINARY THAT SHIPS FAILS (on disk, and in the archive)');
+      assert.match(whyOf(mod, shipped, 6), /1 file\(s\), first: node_modules\/node-pty\/prebuilds\/win32-x64\/conpty\.node/);
+      assert.deepEqual(failing(mod, packaged({ diskOnly: [[`${NPP}/prebuilds/win32-arm64/pty.node`, stray]] })), [6], 'A PREBUILT WINDOWS FILE ON DISK FAILS, whatever its name');
+      assert.deepEqual(failing(mod, packaged({ diskOnly: [['node_modules/other/conpty.node', stray]] })), [6], 'ANOTHER conpty.node ON DISK FAILS');
+    },
+    asar(mod) {
+      const why = (asar, want, msg) => {
+        const dir = packaged({ asar });
+        assert.deepEqual(failing(mod, dir), [7], msg);
+        assert.match(whyOf(mod, dir, 7), want, msg);
+      };
+      why((l) => l.map(([p, u]) => (p === `${NPP}/lib/utils.js` ? [p, false] : [p, u])), /1 node-pty file\(s\) are packed INSIDE app\.asar, first: node_modules\/node-pty\/lib\/utils\.js/, 'NODE-PTY PACKED INSIDE THE ARCHIVE FAILS: the app would load that copy');
+      why((l) => [...l, ['node_modules/other/build/conpty.node', false]], /lists another conpty\.node: node_modules\/other\/build\/conpty\.node/, 'ANOTHER conpty.node IN THE ARCHIVE FAILS');
+      why((l) => [...l, [`${NPP}/prebuilds/win32-x64/pty.node`, true]], /lists a prebuilt Windows binary: node_modules\/node-pty\/prebuilds\/win32-x64\/pty\.node/, 'A PREBUILT WINDOWS BINARY IN THE ARCHIVE FAILS');
+      why((l) => l.filter(([p]) => !p.startsWith(`${NPP}/`)), /does not list node_modules\/node-pty\/package\.json/, 'an archive without node-pty fails');
+      why(() => null, /app\.asar could not be read/, 'no archive fails');
+      why(() => Buffer.from('not an asar at all, only some words'), /could not be read: not an asar archive/, 'a file that is not an archive fails');
+      const empty = mod.inspect(tempDir('phnh-empty-'));
+      assert.deepEqual(empty.checks.map((c) => [c.name, c.ok]), [['a packaged app', false]], 'a folder with no packaged app fails, by name');
+    },
+    report(mod) {
+      const say = (dir) => { const lines = []; return [mod.report(dir, (l) => lines.push(l)), lines]; };
+      const [ok, good] = say(packaged());
+      assert.equal(ok, true);
+      assert.equal(good[good.length - 1], 'PACKAGED NODE-PTY OK (12 checks)');
+      const [bad, lines] = say(packaged({ utils: pristineUtils }));
+      assert.equal(bad, false, 'REPORT RETURNS FALSE WHEN A CHECK FAILS');
+      assert.equal(lines[lines.length - 1], 'PACKAGED NODE-PTY FAILED');
+      assert.ok(lines.includes('FAIL lib/utils.js loads built binaries only: it is the UNPATCHED 1.1.0 loader: it falls back to prebuilds/ silently'), lines.join('\n'));
+      assert.equal(lines.filter((l) => l.startsWith('OK   ')).length, 11);
+    }
+  };
+  const checker = require(CHECKER);
+  for (const name of Object.keys(P)) test(`PACKAGED: ${name}`, () => P[name](checker));
+
+  test('PACKAGED: the tool runs it as --packaged, exits by the result, and writes nothing', () => {
+    const everyFile = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile())
+      .map((e) => path.join(e.parentPath || e.path, e.name)).sort().map((f) => `${f} ${sha(fs.readFileSync(f))}`);
+    const cli = (...args) => spawnSync(process.execPath, [TOOL, ...args], { encoding: 'utf8' });
+    const good = packaged();
+    const before = everyFile(good);
+    const ok = cli('--packaged', good);
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    assert.match(ok.stdout, /PACKAGED NODE-PTY OK \(12 checks\)/);
+    assert.deepEqual(everyFile(good), before, 'the check writes nothing');
+    const bad = cli('--packaged', packaged({ utils: pristineUtils, extra: [[`${NPP}/prebuilds/win32-x64/conpty.node`, stray]] }));
+    assert.equal(bad.status, 1, 'AN UNPATCHED PACKAGED APP EXITS 1');
+    assert.match(bad.stdout, /FAIL lib\/utils\.js loads built binaries only/);
+    assert.match(bad.stdout, /FAIL no prebuilt Windows binary of node-pty ships/);
+    assert.match(bad.stdout, /PACKAGED NODE-PTY FAILED/);
+    for (const args of [['--packaged', good, '--check'], ['--root', good, '--packaged', good], ['--packaged'], ['--packaged', good, '--packaged', good]]) {
+      const r = cli(...args);
+      assert.equal(r.status, 1, `refused: ${args.join(' ')}`);
+      assert.match(r.stderr, /--packaged stands alone|unknown argument "--packaged"/, args.join(' '));
+      assert.doesNotMatch(r.stdout, /PACKAGED NODE-PTY/, 'a refused call checks nothing');
+    }
+    assert.deepEqual(everyFile(good), before);
+  });
+
+  // PTY-HOLD-FIXTURE-ASAR-INVALID-PACKAGE-108: the tool reads an archive as a FILE, under Electron
+  // too. The archive is a real one, written by @electron/asar (the packer electron-builder uses).
+  const RAW_FS = "const fs = process.versions.electron ? require('original-fs') : require('node:fs');";
+  test('ASAR: the tool reads a real archive as a file, under Electron too: packed and unpacked entries, and a temp folder that holds an archive is removed', async () => {
+    const asar = require(require.resolve('@electron/asar', { paths: [path.dirname(require.resolve('app-builder-lib/package.json'))] }));
+    const dir = tempDir('phnh-asar-');
+    const src = path.join(dir, 'app');
+    for (const [rel, bytes] of [['package.json', '{}'], ['out/main/index.js', '// main'], [`${NPP}/build/Release/conpty.node`, 'a binary'], [`${NPP}/lib/utils.js`, '// utils']]) {
+      fs.mkdirSync(path.dirname(path.join(src, rel)), { recursive: true });
+      fs.writeFileSync(path.join(src, rel), bytes);
+    }
+    const archive = path.join(dir, 'resources', 'app.asar');
+    fs.mkdirSync(path.dirname(archive), { recursive: true });
+    await archiveClosed(await asar.createPackageWithOptions(src, archive, { unpack: '*.node' }));
+    assert.ok(fs.statSync(archive).isFile(), 'the archive is a file on disk');
+    const entries = new Map(checker.asarFiles(checker.readAsarHeader(archive)));
+    assert.deepEqual([...entries.keys()].sort(), ['package.json', 'out/main/index.js', `${NPP}/build/Release/conpty.node`, `${NPP}/lib/utils.js`].sort(), 'THE TOOL READS THE INDEX OF A REAL ARCHIVE');
+    assert.equal(entries.get(`${NPP}/build/Release/conpty.node`).unpacked, true, 'the unpacked flag is read');
+    assert.equal(entries.get(`${NPP}/lib/utils.js`).unpacked, undefined, 'a packed file has no unpacked flag');
+    assert.equal(typeof entries.get(`${NPP}/lib/utils.js`).offset, 'string', 'a packed file has its offset');
+    // The mutant: the tool on the plain fs. Under Electron that fs shows the archive as a folder.
+    // It runs in a process of its own: once Electron's fs has looked at an archive it keeps the
+    // file open for as long as the process lives, and then nothing can remove it (EPERM).
+    const mdir = tempDir('phnh-chk-');
+    fs.writeFileSync(path.join(mdir, 'node-pty-race-fix-pins.cjs'), `module.exports = require(${JSON.stringify(path.join(ROOT, 'tools', 'node-pty-race-fix-pins.cjs'))});
+`);
+    fs.writeFileSync(path.join(mdir, 'check-packaged-node-pty.cjs'), mutated(fs.readFileSync(CHECKER, 'utf8'), [[RAW_FS, "const fs = require('node:fs');"]], 'plain fs'));
+    const script = "const m = require(process.argv[1]); try { console.log(JSON.stringify({ entries: m.asarFiles(m.readAsarHeader(process.argv[2])) })); } catch (e) { console.log(JSON.stringify({ code: String(e && e.code), message: String(e && e.message) })); }";
+    const run = (tool) => { const r = spawnSync(process.execPath, ['-e', script, tool, archive], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
+    assert.deepEqual(run(CHECKER).entries, [...entries], 'control: the tool as it stands, in a process of its own, reads the same index');
+    const plain = run(path.join(mdir, 'check-packaged-node-pty.cjs'));
+    if (process.versions.electron) {
+      assert.equal(plain.code, 'EISDIR', `ON THE PLAIN fs UNDER ELECTRON THE TOOL CANNOT READ THE ARCHIVE (it is shown as a folder): ${JSON.stringify(plain)}`);
+    } else {
+      assert.deepEqual(plain.entries, [...entries], 'under Node the plain fs is the same module: the mutant reads the same index');
+    }
+    // The cleanup: the folder goes, archive and all.
+    assert.equal(await removeDir(dir, { budgetMs: 5_000 }), true, 'THE TEMP FOLDER WITH THE ARCHIVE IS REMOVED');
+    assert.equal(fs.existsSync(dir), false, 'nothing of it is left');
+  });
+
+  // The loader itself, in a process of its own: a node-pty with no built binary and a loadable
+  // prebuilt one (Guppy's own addon under conpty.node's name; it stands for "a binary that loads").
+  const ARCH_DIR = `prebuilds/${process.platform}-${process.arch}`;
+  const loaderRun = (utilsText, { built = false } = {}) => {
+    const dir = tempDir('phnh-loader-');
+    const some = fs.readFileSync(path.join(ROOT, 'resources', 'fs-handle', 'bin', 'guppy_fs_handle.node'));
+    for (const [rel, bytes] of [['lib/utils.js', utilsText], [`${ARCH_DIR}/conpty.node`, some], ...(built ? [['build/Release/conpty.node', some]] : [])]) {
+      fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      fs.writeFileSync(path.join(dir, rel), bytes);
+    }
+    const script = "try { const r = require(process.argv[1]).loadNativeModule('conpty'); console.log('LOADED ' + r.dir + ' ' + typeof r.module.procOpen); } catch (e) { console.log('THREW ' + e.message); }";
+    const r = spawnSync(process.execPath, ['-e', script, path.join(dir, 'lib', 'utils.js')], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const L = {
+    loader(utilsText) {
+      const out = loaderRun(utilsText);
+      assert.match(out, /^THREW Guppy: node-pty native module conpty\.node did not load from build\/Release or build\/Debug\./, `WITH NO BUILT BINARY THE LOADER THROWS; IT DOES NOT TAKE THE PREBUILT ONE: ${out}`);
+      assert.match(out, /never falls back to the unpatched prebuilt binary that node-pty ships/);
+      assert.match(out, /run `npm run postinstall`; for an installed Guppy, reinstall it\. Cause: Error: Cannot find module/, 'it says what to do, and why the load failed');
+      assert.equal(loaderRun(utilsText, { built: true }), 'LOADED ../build/Release/ function', 'the built binary loads');
+    }
+  };
+  test('LOADER: with no built binary it throws and names the cause; the prebuilt binary is never taken', () => {
+    L.loader(builtUtils);
+    // Control: node-pty's own loader takes the prebuilt binary without a word. This is what is removed.
+    assert.equal(loaderRun(pristineUtils), `LOADED ../${ARCH_DIR}/ function`, 'control: pristine 1.1.0 falls back');
+  });
+
+  test('WIRING: the build leaves the prebuilt Windows binaries out, and a cut runs the packaged check', () => {
+    const yml = fs.readFileSync(path.join(ROOT, 'electron-builder.yml'), 'utf8');
+    const pats = yml.slice(yml.indexOf('\nfiles:'), yml.indexOf('\nextraResources:')).split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('- "!')).map((l) => l.slice(4, -1));
+    const m = require(require.resolve('minimatch', { paths: [path.dirname(require.resolve('app-builder-lib/package.json'))] }));
+    const minimatch = m.minimatch || m.default || m;
+    const gone = (f) => pats.some((p) => minimatch(f, p, { dot: true }));
+    for (const f of ['prebuilds/win32-x64/conpty.node', 'prebuilds/win32-x64/conpty/OpenConsole.exe', 'prebuilds/win32-arm64/pty.node', 'prebuilds/win32-x64/winpty-agent.exe']) {
+      assert.ok(gone(`node_modules/node-pty/${f}`), `electron-builder.yml SHIPS A PREBUILT WINDOWS BINARY: ${f}`);
+    }
+    for (const f of ['build/Release/conpty.node', 'build/Release/conpty/OpenConsole.exe', 'build/Release/conpty/conpty.dll', 'build/Release/winpty-agent.exe', 'lib/utils.js', 'lib/windowsPtyAgent.js', 'lib/worker/conoutSocketWorker.js', 'lib/shared/conout.js', 'package.json', pins.MARKER_FILE, 'prebuilds/darwin-arm64/pty.node']) {
+      assert.ok(!gone(`node_modules/node-pty/${f}`), `electron-builder.yml DROPS A FILE THE APP NEEDS: ${f}`);
+    }
+    const cut = fs.readFileSync(path.join(ROOT, 'scripts', 'cut-cmd-natives.cjs'), 'utf8');
+    const check = cut.slice(cut.indexOf('function check() {'), cut.indexOf('function gate() {'));
+    const at = check.indexOf("path.join('tools', 'patch-node-pty-root-handle.cjs'),\n    '--packaged',\n    path.join('dist', 'win-unpacked')".replace(/\n/g, check.includes('\r\n') ? '\r\n' : '\n'));
+    assert.ok(at > 0, 'A CUT RUNS --packaged ON dist/win-unpacked');
+    assert.ok(at < check.indexOf("path.join('scripts', 'check-cut-natives.cjs')"), 'before the natives check');
+    assert.equal((cut.match(/\bcheck\(\);/g) || []).length, 2, 'on both build paths (--dist-only and the full cut)');
+  });
+
+  const mutated = (text, edits, tag) => {
+    for (const [from, to] of edits) {
+      const hits = text.split(from).length - 1;
+      assert.equal(hits, 1, `mutant ${tag}: edit target must match EXACTLY ONCE, matched ${hits}: ${JSON.stringify(from.slice(0, 80))}`);
+      text = text.replace(from, () => to);
+    }
+    return text;
+  };
+  /** A mutant of the checker, loaded from a folder of its own; its pins are the real ones. */
+  const checkerFrom = (text) => {
+    const dir = tempDir('phnh-chk-');
+    fs.writeFileSync(path.join(dir, 'node-pty-race-fix-pins.cjs'), `module.exports = require(${JSON.stringify(path.join(ROOT, 'tools', 'node-pty-race-fix-pins.cjs'))});\n`);
+    fs.writeFileSync(path.join(dir, 'check-packaged-node-pty.cjs'), text);
+    return require(path.join(dir, 'check-packaged-node-pty.cjs'));
+  };
+  const PACKAGED_MUTANTS = [
+    { name: 'P1 any loader passes', edits: [['utilsSha === pins.UTILS_JS_BUILT_ONLY_SHA256,', 'true,']], run: P.files, dies: /AN UNPATCHED LOADER FAILS THE PACKAGED CHECK/ },
+    { name: 'P2 prebuilt files on disk are not looked for', edits: [["add('no prebuilt Windows binary of node-pty ships', strays.length === 0,", "add('no prebuilt Windows binary of node-pty ships', true,"]], run: P.strays, dies: /A PREBUILT WINDOWS BINARY THAT SHIPS FAILS/ },
+    { name: 'P3 node-pty inside the archive passes', edits: [[': packed.length ? ', ': false ? ']], run: P.asar, dies: /NODE-PTY PACKED INSIDE THE ARCHIVE FAILS/ },
+    { name: 'P4 any windowsPtyAgent.js passes', edits: [['agentSha === pins.AGENT_JS_HANDOFF_SHA256,', 'true,']], run: P.files, dies: /AN UNPATCHED windowsPtyAgent\.js FAILS THE PACKAGED CHECK/ },
+    { name: 'P5 the imports are not read', edits: [['binarySha !== null && lacks.length === 0,', 'binarySha !== null,']], run: P.binary, dies: /A BINARY WITHOUT DuplicateHandle FAILS/ },
+    { name: 'P6 the record need not match the binary', edits: [[': recorded !== binarySha ? ', ': false ? ']], run: P.binary, dies: /A BINARY THAT IS NOT THE RECORDED BUILD FAILS/ },
+    { name: 'P7 another conpty.node in the archive passes', edits: [[': others.length ? ', ': false ? ']], run: P.asar, dies: /ANOTHER conpty\.node IN THE ARCHIVE FAILS/ },
+    { name: 'P8 the report always says OK', edits: [['const ok = checks.every((c) => c.ok);', 'const ok = true;']], run: P.report, dies: /REPORT RETURNS FALSE WHEN A CHECK FAILS/ },
+    { name: 'P9 only prebuilds/ is searched on disk', edits: [[' || (p.endsWith(\'/conpty.node\') && p !== `${NP}/${BUILT}`));', ');']], run: P.strays, dies: /ANOTHER conpty\.node ON DISK FAILS/ },
+    { name: 'P10 a prebuilt binary in the archive passes', edits: [[': prebuilt.length ? ', ': false ? ']], run: P.asar, dies: /A PREBUILT WINDOWS BINARY IN THE ARCHIVE FAILS/ },
+    { name: 'P11 only conpty.node counts as prebuilt on disk', edits: [['WIN_PREBUILT.test(`/${p}`) || (p.endsWith', '(p.endsWith']], run: P.strays, dies: /A PREBUILT WINDOWS FILE ON DISK FAILS/ },
+    { name: 'P12 any output worker passes', edits: [['workerSha === pins.WORKER_JS_QUIET_SHA256,', 'true,']], run: P.files, dies: /AN UNPATCHED OUTPUT WORKER FAILS THE PACKAGED CHECK/ },
+    { name: 'P13 the close-on-exit name is not looked for', edits: [['binarySha !== null && pins.hasCloseMarker(binary),', 'binarySha !== null,']], run: P.binary, dies: /A BINARY WITHOUT THE CLOSE ON EXIT FAILS THE PACKAGED CHECK/ },
+    { name: 'P14 any OpenConsole passes', edits: [['ships in build/Release/conpty`, !!ocArch,', 'ships in build/Release/conpty`, true,']], run: P.files, dies: /A PACKAGED APP WITHOUT OpenConsole\.exe FAILS/ },
+    { name: 'P15 only OpenConsole.exe is compared', edits: [['oc.every(([n, s]) => s === pins.OPENCONSOLE_SHA256[a][n])', "oc.every(([n, s]) => n !== 'OpenConsole.exe' || s === pins.OPENCONSOLE_SHA256[a][n])"]], run: P.files, dies: /A conpty\.dll THAT IS NOT THE PINNED BUILD FAILS/ },
+    { name: 'P16 the archive need not list the pair', edits: [['BUILT, ...OPENCONSOLE].filter', 'BUILT].filter']], run: P.files, dies: /A PACKAGED APP WITHOUT OpenConsole\.exe FAILS \(on disk, and in the archive\)/ },
+    { name: 'P17 any windowsTerminal.js passes', edits: [['termSha === pins.TERMINAL_JS_JOIN_SHA256,', 'true,']], run: P.files, dies: /AN UNPATCHED windowsTerminal\.js FAILS THE PACKAGED CHECK/ },
+    { name: 'P18 the archive need not list windowsTerminal.js', edits: [["'lib/worker/conoutSocketWorker.js', 'lib/windowsTerminal.js', BUILT,", "'lib/worker/conoutSocketWorker.js', BUILT,"]], run: P.files, dies: /AN ARCHIVE THAT DOES NOT LIST windowsTerminal\.js FAILS/ }
+  ];
+  test('MUTANT CENSUS (packaged check, loader): every mutant applies once and dies at the assertion that names its guarantee', async (t) => {
+    const source = fs.readFileSync(CHECKER, 'utf8');
+    const dying = (name, fn, dies) => assert.throws(fn, (e) => {
+      assert.match(String(e && e.message), dies, `${name}: died for the wrong reason: ${e && e.message}`);
+      return true;
+    }, `${name}: MUST DIE`);
+    for (const mu of PACKAGED_MUTANTS) {
+      await t.test(`mutant: ${mu.name}`, () => { const mod = checkerFrom(mutated(source, mu.edits, mu.name)); dying(mu.name, () => mu.run(mod), mu.dies); });
+    }
+    await t.test('mutant: L1 the loader keeps the prebuilt folder on Windows', () => {
+      const text = mutated(builtUtils, [["        dirs = ['build/Release', 'build/Debug'];\n", '        dirs = dirs;\n']], 'L1');
+      dying('L1', () => L.loader(text), /WITH NO BUILT BINARY THE LOADER THROWS; IT DOES NOT TAKE THE PREBUILT ONE/);
+    });
+    await t.test('mutant: L2 the loader throws node-pty\'s own words', () => {
+      const text = mutated(builtUtils, [['    if (guppyBuiltOnly) {\n        throw new Error("Guppy: ', '    if (false) {\n        throw new Error("Guppy: ']], 'L2');
+      dying('L2', () => L.loader(text), /WITH NO BUILT BINARY THE LOADER THROWS; IT DOES NOT TAKE THE PREBUILT ONE/);
+    });
   });
 
   // ---- real terminals ----------------------------------------------------------------------
@@ -333,7 +778,42 @@ if (!WIN) {
   const DIR = tempDir('phnh-');
   fs.writeFileSync(path.join(DIR, 'idle.js'), "process.stdout.write('phnh-root-up'); setInterval(() => {}, 1000);\n");
   fs.writeFileSync(path.join(DIR, 'gone.js'), '\n');
-  const realPtySpawn = nodePty.spawn;
+  // TEST-TEMP-LEAK-UNDER-LOAD: every real terminal of this file is spawned here, and its root
+  // (cwd = DIR) is held by handle at once, from node-pty's handoff: a hold of this file's own, so a
+  // root that dies before any other hold (THE GAP) is still held and its pid stays its own. DIR is
+  // removed only once every root has EXITED (a close or an exit report does not wait for the
+  // process), with no swallow: a root that will not exit, or a DIR that will not go, fails here.
+  const { awaitHeldExit } = require('./tools/await-exit.cjs');
+  const idHold = loadTs(IDF);
+  const holds = [];
+  const ptySpawn = nodePty.spawn;
+  // FLAKE-PTY-HOLD-NODEPTY-HANDOFF-TIMEOUT: Windows attaches no pseudoconsole to a GUI-subsystem
+  // program, so such a root's output never reaches the terminal and a cell that waits for it only
+  // times out. Under the Electron leg process.execPath is electron.exe, which is one (also when it
+  // runs as Node). Every root is read before it is spawned, so the red names the program.
+  const { consoleNode, peSubsystem } = require('./tools/console-node.cjs');
+  // The root of every real terminal here: a console-subsystem node.exe, found and checked by
+  // consoleNode() (this process on the Node leg; never an unchecked process.execPath).
+  const NODE = consoleNode().file;
+  const subsystems = new Map();
+  const assertConsoleRoot = (file) => {
+    if (!subsystems.has(file)) subsystems.set(file, peSubsystem(file));
+    const sub = subsystems.get(file);
+    assert.equal(sub, 3, `THE ROOT OF A REAL TERMINAL IS A CONSOLE PROGRAM: ${file} has PE subsystem ${sub}${sub === 2 ? ' (GUI)' : ''}, not 3 (console). A PTY does not attach it: its output never arrives`);
+  };
+  const realPtySpawn = function spawn(...a) {
+    assertConsoleRoot(a[0]);
+    const proc = ptySpawn.apply(this, a);
+    const hold = idHold.holdRoot(proc.pid, 'win32', idHold.rootHandoff(proc));
+    assert.ok(hold, `the root is held by handle from node-pty's handoff. ${HINT}`);
+    holds.push({ pid: proc.pid, hold });
+    return proc;
+  };
+  test.after(async () => {
+    for (const { pid, hold } of holds) { if (hold.alive()) { try { process.kill(pid); } catch { /* gone */ } } }
+    try { await awaitHeldExit(holds); } finally { for (const h of holds) h.hold.release(); }
+    fs.rmSync(DIR, { recursive: true, force: true });
+  });
   const { armEarlyKill } = loadTs(PTYF);
   const pause = new Int32Array(new SharedArrayBuffer(4));
 
@@ -354,7 +834,7 @@ if (!WIN) {
   }
   /** A real terminal whose root exits at once; returns with the root dead and nothing told to JS. */
   function spawnDeadRoot() {
-    const proc = realPtySpawn(process.execPath, [path.join(DIR, 'gone.js')], { cols: 80, rows: 24, cwd: DIR, useConpty: true });
+    const proc = realPtySpawn(NODE, [path.join(DIR, 'gone.js')], { cols: 80, rows: 24, cwd: DIR, useConpty: true });
     // A root that printed nothing never makes its terminal "ready", and node-pty queues kill()
     // until then: the product's own arm makes dispose() below close it (PTY-EARLY-KILL-LEAK).
     assert.ok(armEarlyKill(proc, 'win32'), 'the terminal has the internals armEarlyKill needs');
@@ -392,7 +872,7 @@ if (!WIN) {
   });
 
   test('ADDON: only the handle node-pty handed over is adopted, and only for its own pid', async () => {
-    const proc = realPtySpawn(process.execPath, [path.join(DIR, 'idle.js')], { cols: 80, rows: 24, cwd: DIR, useConpty: true });
+    const proc = realPtySpawn(NODE, [path.join(DIR, 'idle.js')], { cols: 80, rows: 24, cwd: DIR, useConpty: true });
     const gone = exitOf(proc);
     try {
       let seen = '';
@@ -411,6 +891,12 @@ if (!WIN) {
       assert.equal(addon.procAlive(byPid), true, 'the open by pid still works for a live child');
       proc.kill();
       await within(gone, 'the exit after the close');
+      // node-pty reports 'exit' when the output pipe closes, and that follows the console's end,
+      // not the root's. Measured 2026-11-17 with a root that is slow to finish exiting: kill()
+      // returns, the console closed, while the root still reads alive, and the report comes about
+      // 55 ms later. Under load the root's last steps can outlast that (seen once, full suite).
+      // The root's own end is what the hold follows: wait for the kernel to say so.
+      await within(new Promise((resolve) => { const t = setInterval(() => { if (!addon.procAlive(hold)) { clearInterval(t); resolve(); } }, 5); t.unref(); }), 'the root to end after kill() (THE HOLD FOLLOWS THE ROOT)');
       assert.equal(addon.procAlive(hold), false, 'THE HOLD FOLLOWS THE ROOT: dead once it exited');
       assert.equal(addon.procAlive(byPid), false);
       addon.procClose(hold);
@@ -467,16 +953,16 @@ if (!WIN) {
         const report = agent._$onProcessExit;
         let pending = null;
         let holding = true;
-        agent._$onProcessExit = function onProcessExit(code) {
-          if (holding) { pending = () => report.call(this, code); return undefined; }
-          return report.call(this, code);
+        agent._$onProcessExit = function onProcessExit(code, unstarted) {
+          if (holding) { pending = () => report.call(this, code, unstarted); return undefined; }
+          return report.call(this, code, unstarted);
         };
         letReport = () => { holding = false; const p = pending; pending = null; if (p) p(); };
         blockUntilExited(proc.pid);
         return proc;
       };
       try {
-        const r = await m.spawn({ id: 'phnh-gap', cwd: DIR, command: process.execPath, args: [path.join(DIR, 'gone.js')], cols: 80, rows: 24, env: {} }, owner);
+        const r = await m.spawn({ id: 'phnh-gap', cwd: DIR, command: NODE, args: [path.join(DIR, 'gone.js')], cols: 80, rows: 24, env: {} }, owner);
         assert.ok(r.ok, `spawn: ${r.error}`);
         assert.equal(made, 1, "the product spawned through node-pty's spawn (the fixture saw it)");
         const session = m.sessions.get('phnh-gap');
@@ -493,55 +979,6 @@ if (!WIN) {
         if (raw && !closedByProduct) dispose(raw);
       }
     },
-    /** The product's close of a live terminal, with node-pty's by-pid sweep in the test's hands:
-     *  no helper is forked, the list arrives when the test says, and "kill each entry" is recorded. */
-    sweep: async (Pty) => {
-      const m = new Pty();
-      const owner = { isDestroyed: () => false, send: () => {} };
-      const order = [];
-      let arrive = () => {};
-      let raw = null;
-      let gone = null;
-      let up = null;
-      let closedByProduct = false;
-      nodePty.spawn = function spawn(...a) {
-        const proc = realPtySpawn.apply(this, a);
-        raw = proc;
-        gone = exitOf(proc);
-        let seen = '';
-        up = new Promise((resolve) => { const sub = proc.onData((d) => { seen += d; if (seen.includes('phnh-root-up')) { sub.dispose(); resolve(); } }); });
-        proc._agent._getConsoleProcessList = () => new Promise((resolve) => {
-          order.push('asked');
-          arrive = () => resolve({ forEach: () => { order.push('swept'); } });
-        });
-        return proc;
-      };
-      const turns = async () => { for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve)); };
-      try {
-        const r = await m.spawn({ id: 'phnh-sweep', cwd: DIR, command: process.execPath, args: [path.join(DIR, 'idle.js')], cols: 80, rows: 24, env: {} }, owner);
-        assert.ok(r.ok, `spawn: ${r.error}`);
-        const session = m.sessions.get('phnh-sweep');
-        assert.ok(session && session.hold, 'the terminal holds its root');
-        const release = session.hold.release;
-        session.hold.release = () => { order.push('released'); return release(); };
-        await within(up, "the root's first output");
-        assert.ok(m.kill('phnh-sweep').ok, 'kill()');
-        closedByProduct = true;
-        // The close ends the root. Its exit is reported with the sweep still out.
-        await within(gone, 'the exit after the close');
-        await turns();
-        assert.deepEqual(order, ['asked'], "THE HOLD OUTLIVES NODE-PTY'S SWEEP: nothing releases it while the by-pid list is still out, not the kill's own end and not the root's exit");
-        assert.equal(session.hold.alive(), false, 'the root is dead, and its pid is still reserved by the hold');
-        arrive();
-        await turns();
-        assert.deepEqual(order, ['asked', 'swept', 'released'], 'THE HOLD IS RELEASED WHEN THE SWEEP HAS RUN: after the kills of the list, once');
-      } finally {
-        nodePty.spawn = realPtySpawn;
-        arrive();
-        if (gone && closedByProduct) await within(gone, 'the exit of the closed terminal');
-        if (raw && !closedByProduct) dispose(raw);
-      }
-    }
   };
 
   test('THE GAP, holdRoot: the root died before the hold and is held by its own handle', () => G.identity(freshId()));
@@ -556,16 +993,7 @@ if (!WIN) {
       run: (mod) => G.identity(mod), dies: /A ROOT THAT DIED BEFORE THE HOLD IS HELD BY ITS OWN HANDLE/ },
     { file: PTYF, name: 'A6 spawn does not pass the handoff (the code before this card)', edits: [['holdRoot(proc.pid, process.platform, rootHandoff(proc))', 'holdRoot(proc.pid, process.platform)']],
       run: (mod) => G.spawn(mod.PtyManager), dies: /THE GAP: a terminal whose root died before the hold still holds it/ },
-    { file: PTYF, name: "S1 node-pty's sweep is not a user of the hold (the code before this follow-up)", edits: [['    if (!pending) return;\n', '    return;\n']],
-      run: (mod) => G.sweep(mod.PtyManager), dies: /THE HOLD OUTLIVES NODE-PTY'S SWEEP/ },
-    { file: PTYF, name: 'S2 the sweep is counted, and dropped without waiting for it', edits: [['    pending.then(done, done);\n', '    done();\n']],
-      run: (mod) => G.sweep(mod.PtyManager), dies: /THE HOLD OUTLIVES NODE-PTY'S SWEEP/ },
-    { file: PTYF, name: "S3 the root's exit releases the hold whoever still uses it", edits: [['        if (!session.holdUsers) session.hold?.release();\n', '        session.hold?.release();\n']],
-      run: (mod) => G.sweep(mod.PtyManager), dies: /THE HOLD OUTLIVES NODE-PTY'S SWEEP/ },
-    { file: PTYF, name: 'S4 the hold is released when the list arrives, before the kills of it', edits: [['    try { s.proc.kill(); } catch { /* already gone */ }\n    // node-pty', '    const agent = (s.proc as any)._agent; const early = agent._getConsoleProcessList;\n    agent._getConsoleProcessList = () => { const p = early.call(agent); p.then(() => this.dropHold(s)); return p; };\n    try { s.proc.kill(); } catch { /* already gone */ }\n    // node-pty']],
-      run: (mod) => G.sweep(mod.PtyManager), dies: /THE HOLD IS RELEASED WHEN THE SWEEP HAS RUN/ }
   );
-  test("THE SWEEP, pty.ts: the hold is kept until node-pty's by-pid kill sweep has run", () => G.sweep(loadTs(PTYF).PtyManager));
 }
 
 test('MUTANT CENSUS: every mutant applies once and dies at the assertion that names its guarantee', async (t) => {

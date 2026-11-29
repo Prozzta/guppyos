@@ -116,13 +116,19 @@ function testFiles(dir) {
 // variable) with cwd os.tmpdir(), and gets the runner's env in suite runs.
 const KNOWN = {
   'electron-harness/electron-bin.cjs': 1,
-  'heavy-cpu-options-191.test.cjs': 2, // INT 1.1.102: + cap-199's known-folder query (B1)
+  'heavy-cpu-options-191.test.cjs': 1, // FLAKE-HEAVY-CPU-OPTIONS-191-B1: the B1 query moved with its cell (the perf row below)
   'heavy-job-lock.test.cjs': 1,
+  'heavy-lock-release-lag-197.test.cjs': 1, // LAG197-MEMBER-KILL-IDENTITY-108: the member kill by held handle
+  'mail-rig/driver.cjs': 1, // FLAKE-MAILRIG-F3-RIGHOST-STARTUP-EXIT-108: the event-log read on a -1 rig-host exit
   'mutant-runners-tap.test.cjs': 1,
+  'perf/heavy-cpu-live-bash-b1.perf.cjs': 1, // INT 1.1.102: cap-199's known-folder query (B1), now in the serial perf lane
+  'own-procs-pid-recycle.test.cjs': 1, // OWNPROCS-STOPPROCESS-THROW-108: terminal Stop-Process race behavior pin
   'ps-policy-temp-leak-198.test.cjs': 2,
+  'pty-conhost-leak-native.test.cjs': 3, // PTY-CONHOST-LEAK-NATIVE: the console-host listing, and the end of a host a manager left; CONHOST-LEAK-NATIVE-CLEANUP-KILL-IDENTITY-108: + endOwnHost, the cleanup's kill by held handle
   'rebrand-a-182.test.cjs': 1,
   'rebrand-updater-base-183.test.cjs': 1,
   'test-runner-glob.test.cjs': 1,
+  'tools/await-exit.cjs': 1, // TEST-TEMP-LEAK-UNDER-LOAD: the wait by handle for an exited child's orphans
   'tools/codex-exit-repro.cjs': 1,
   'tools/file-watchdog.cjs': 1,
   'tools/layer-b-core.cjs': 4,

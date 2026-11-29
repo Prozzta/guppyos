@@ -138,7 +138,7 @@ test('digest: the backstop closes of the last 24 h are listed; none, no section'
 async function floor(t) {
   const home = fs.mkdtempSync(path.join(JAIL, 'floor-'));
   const hive = new HiveManager(() => home, () => true);
-  t.after(() => { hive.dispose(); fs.rmSync(home, { recursive: true, force: true }); });
+  t.after(async () => { hive.dispose(); await hive.drainReads(); fs.rmSync(home, { recursive: true, force: true }); });
   await hive.ensureAgent({ id: 'god-1', name: 'Michael', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'andy-1', name: 'Andy', provider: 'claude', cwd: home });
   return hive;
@@ -151,9 +151,9 @@ test('hive: a backstop close tells both sides once, logs its reason, is recorded
   const ask = hive.send({ to: 'andy-1', act: 'request', subject: 'Look at the logs', body: 'go' }, 'god-1');
   const human = hive.send({ to: 'andy-1', act: 'request', subject: 'Human must pick', body: 'go', needs_human: true }, 'god-1');
   assert.equal(hive.mail.ledger('andy-1').entries[human.id].needsHuman, true, 'stamped at delivery through the real send path');
-  hive.addTask({ id: 'ASK-QA-1', title: 'needs the Human', status: 'blocked', dependsOn: [], humanQA: [{ q: 'Which one?', askedAt: new Date().toISOString() }] });
+  await hive.addTask({ id: 'ASK-QA-1', title: 'needs the Human', status: 'blocked', dependsOn: [], humanQA: [{ q: 'Which one?', askedAt: new Date().toISOString() }] });
   // C90-MAILCARD: an agent's message names its card (MISC-1, a neutral card); god's direct mail says card "none".
-  hive.addTask({ id: 'MISC-1', title: 'misc', status: 'doing', dependsOn: [] });
+  await hive.addTask({ id: 'MISC-1', title: 'misc', status: 'doing', dependsOn: [] });
   const onQA = hive.send({ to: 'andy-1', act: 'request', subject: 'build it once the Human picks', body: 'go', card: 'ASK-QA-1' }, 'god-1');
   hive.send({ to: 'god-1', act: 'inform', subject: 'something else', body: 'fyi', card: 'MISC-1' }, 'andy-1');
   assert.deepEqual(hive.autoCloseStaleObligations(null), [], 'fresh: open');

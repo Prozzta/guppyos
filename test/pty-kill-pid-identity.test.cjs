@@ -34,6 +34,9 @@ const path = require('node:path');
 const loadTs = require('./load-ts.cjs');
 const { readSource } = require('./read-source.cjs');
 const { tempDir } = require('./tools/test-temp.cjs');
+// The PTY root is a CONSOLE node: on the Electron leg process.execPath is electron.exe (GUI), which
+// no pseudo-console attaches (D1, the inbox conhost, never got the root's first output).
+const { consoleNode } = require('./tools/console-node.cjs');
 
 const PTYF = 'src/main/pty.ts';
 const KILLF = 'src/main/procKill.ts';
@@ -222,10 +225,25 @@ if (!WIN) {
   fs.writeFileSync(path.join(DIR, 'root.js'), "process.stdout.write('pkpi-root-up'); setInterval(() => {}, 1000);\n");
   let seq = 0;
 
+  // TEST-TEMP-LEAK-UNDER-LOAD: each root (cwd = DIR) is held by handle from its spawn, a hold of this
+  // file's own beside the session's, so its pid stays its own and the kill below reaches no stranger.
+  // DIR is removed only once every root has EXITED (the close and the exit report do not wait for
+  // the process), with no swallow: a root that will not exit, or a DIR that will not go, fails here.
+  const { awaitHeldExit } = require('./tools/await-exit.cjs');
+  const idHold = loadTs(IDF);
+  const holds = [];
+  test.after(async () => {
+    for (const { pid, hold } of holds) { if (hold.alive()) { try { realKill.call(process, pid); } catch { /* gone */ } } }
+    try { await awaitHeldExit(holds); } finally { for (const h of holds) h.hold.release(); }
+    fs.rmSync(DIR, { recursive: true, force: true });
+  });
+
   /**
    * A real terminal whose root idles. `holdBack`: node-pty's exit report is kept from the product
-   * until letReport() (the window). Gives the scenario:
+   * until letReport() (the window), and so is its 'exit' event. `holdExit`: only the 'exit' event
+   * is kept back; the report runs when it comes. Gives the scenario:
    *   dead      resolves when node-pty's wait thread has delivered the exit (its handle is closed);
+   *   pipeClosed resolves when the host has closed the output pipe (after node-pty's own listener);
    *   reported  resolves when the report has RUN in JS (the product can know);
    *   exited    resolves on node-pty's 'exit' event (after the product's own handler);
    *   closed    resolves when the ConPTY is closed.
@@ -240,11 +258,14 @@ if (!WIN) {
     let root = 0;
     let letReport = () => {};
     try {
-      const r = await m.spawn({ id, cwd: DIR, command: process.execPath, args: [path.join(DIR, 'root.js')], cols: 80, rows: 24, env: {} }, owner);
+      const r = await m.spawn({ id, cwd: DIR, command: consoleNode().file, args: [path.join(DIR, 'root.js')], cols: 80, rows: 24, env: {} }, owner);
       assert.ok(r.ok, `spawn: ${r.error}`);
       const session = m.sessions.get(id);
       const proc = session.proc;
       root = proc.pid;
+      const own = idHold.holdRoot(root, 'win32', idHold.rootHandoff(proc));
+      assert.ok(own, 'the root is held by handle (resources/fs-handle built)');
+      holds.push({ pid: root, hold: own });
       // Start once the root has spoken (a ConPTY closed in its first milliseconds can throw
       // node-pty's "stream.push() after EOF" outside any test).
       let seen = '';
@@ -258,7 +279,8 @@ if (!WIN) {
       const agent = proc._agent;
       const report = agent._$onProcessExit;
       const hooks = [];
-      let holding = opts.holdBack === true;
+      let holdingReport = opts.holdBack === true;
+      let holdingExit = opts.holdBack === true || opts.holdExit === true;
       let pending = null;
       const deliver = (self, code) => {
         const out = report.call(self, code);
@@ -268,23 +290,55 @@ if (!WIN) {
       };
       agent._$onProcessExit = function onProcessExit(code) {
         onDead();
-        if (holding) { pending = () => deliver(this, code); return undefined; }
+        if (holdingReport) { pending = () => deliver(this, code); return undefined; }
         return deliver(this, code);
       };
-      letReport = () => { holding = false; const p = pending; pending = null; if (p) p(); };
+      // On the bundled OpenConsole (useConptyDll, PTY-CONHOST-ORPHAN option A) node-pty tells the
+      // product of the exit by a SECOND route: the host closes the output pipe once its last client
+      // has gone, and the socket's close emits 'exit' (windowsTerminal.js), whether or not the wait
+      // thread's report has run. Holding only the report left that close free: under load it landed
+      // before kill(), the product's onExit dropped the session, and kill() found "no pty" (suite
+      // -r8). So the window holds both. The same close, landing before the report, dropped the
+      // session ahead of the quit that quitExited launches in the report's turn: the quit closed
+      // nothing (FLAKE-PTY-KILL-PID-IDENTITY-QUIT-CONPTY-NOT-CLOSED-108). That cell holds the
+      // 'exit' event alone (holdExit), so its report always comes first.
+      let pendingExit = null;
+      const emit = proc.emit;
+      proc.emit = function emitHeld(ev, ...a) {
+        if (ev === 'exit' && holdingExit) {
+          // re-read the code at delivery, as node-pty would have had the close come after the report
+          pendingExit = () => emit.call(this, 'exit', this._agent.exitCode, ...a.slice(1));
+          return true;
+        }
+        return emit.call(this, ev, ...a);
+      };
+      // The window waits on the host's pipe close itself, not on an 'exit' emitted while the report
+      // is held: a node-pty that emits 'exit' only once the report has run emits none in the
+      // window. node-pty's own 'close' listener was added at spawn, so it has run by the time this
+      // one does: an 'exit' it emitted there is already held.
+      let onPipeClosed = null;
+      const pipeClosed = new Promise((resolve) => { onPipeClosed = resolve; });
+      agent._outSocket.once('close', () => onPipeClosed());
+      letReport = () => {
+        holdingReport = false; holdingExit = false;
+        const p = pending; pending = null; if (p) p();
+        const e = pendingExit; pendingExit = null; if (e) e();
+      };
       rawClose = proc.kill.bind(proc);
       proc.kill = (...a) => { closes += 1; onClose(); return rawClose(...a); };
-      // node-pty's kill() asks for the root's console process list and kills its entries when it
-      // arrives: a use of the pid that ends after the close (PTY-HOLD-NODEPTY-HANDOFF follow-up).
+      // node-pty's kill() on the inbox conhost asked for the root's console process list and killed
+      // its entries when it arrived: a use of the pid that ended after the close (PTY-HOLD-NODEPTY-
+      // HANDOFF follow-up). On the bundled OpenConsole (useConptyDll, PTY-CONHOST-ORPHAN option A)
+      // the close kills by handle and asks for no list: the last use of the pid is closeTree's own.
       let sweep = null;
       const list = agent._getConsoleProcessList;
       agent._getConsoleProcessList = function consoleProcessList(...a) { sweep = list.apply(this, a); return sweep; };
-      const swept = async () => { assert.ok(sweep, "node-pty's close asked for the console process list"); await within(sweep, "node-pty's own by-pid sweep"); await turns(3); };
+      const swept = async () => { assert.equal(sweep, null, "NO BY-PID SWEEP AFTER THE CLOSE: node-pty's close on the bundled OpenConsole asks for no console process list"); await turns(3); };
       let releases = 0;
       if (session.hold) { const release = session.hold.release; session.hold.release = () => { releases += 1; release(); }; }
       /** End the root for real. It is running, so the pid is its own. */
       const endRoot = () => { assert.equal(REAL.rootState(proc), 'running', 'the root is running when the scenario ends it'); realKill.call(process, root); };
-      return await scenario({ m, id, root, proc, session, dead, reported, exited, closed, endRoot, letReport, atReport: (h) => hooks.push(h), closes: () => closes, releases: () => releases, swept });
+      return await scenario({ m, id, root, proc, session, dead, pipeClosed, reported, exited, closed, endRoot, letReport, atReport: (h) => hooks.push(h), closes: () => closes, releases: () => releases, swept });
     } finally {
       reused.delete(root); vacant.delete(root);
       answers = [];
@@ -300,12 +354,16 @@ if (!WIN) {
   const W = {
     /** (a) THE CARD. The root is dead, node-pty has closed its handle, the exit report has not run,
      *  and something is alive under the root's old pid. kill() arrives now. */
-    window: (Pty) => withTerminal(Pty, { holdBack: true }, async ({ m, id, root, proc, dead, closed, endRoot, letReport }) => {
+    window: (Pty) => withTerminal(Pty, { holdBack: true }, async ({ m, id, root, proc, dead, pipeClosed, closed, endRoot, letReport }) => {
       endRoot();
       await within(dead, "node-pty's wait thread to see the root dead");
+      // the worst order, every run: the host's output close has come too (its 'exit' is held back)
+      await within(pipeClosed, "the host's output pipe close");
       assert.equal(REAL.rootState(proc), 'running', "the window is real: the root is dead and node-pty's report still reads 'running'");
+      assert.ok(m.sessions.has(id), 'the window is real: the product has not been told of the exit by either route');
       reused.add(root);
-      assert.ok(m.kill(id).ok, 'kill()');
+      const killed = m.kill(id);
+      assert.ok(killed.ok, `kill(): ${killed.error}`);
       await within(closed, 'the ConPTY close');
       await turns(3);
       assert.equal(sweepsOf(root), 0, `IN THE WINDOW NO SWEEP NAMES THE PID: the root was dead, its exit not yet reported, another process alive under pid ${root}, and taskkill /T /F was pointed at it (${sweepsOf(root)} sweep(s))`);
@@ -323,19 +381,26 @@ if (!WIN) {
       letReport();
     }),
     /** (c) Quit in the same turn as the exit report of a root that died on its own. */
-    quitExited: (Pty) => withTerminal(Pty, {}, async ({ m, root, reported, endRoot, atReport, closes }) => {
+    quitExited: (Pty) => withTerminal(Pty, { holdExit: true }, async ({ m, id, root, reported, endRoot, letReport, atReport, closes }) => {
       let quit = null;
-      atReport(() => { reused.add(root); quit = m.killAllAsync(2_000); });
+      let listed = null;
+      atReport(() => { listed = m.sessions.has(id); reused.add(root); quit = m.killAllAsync(2_000); });
       endRoot();
       await within(reported, "node-pty's exit report");
+      // else the quit finds no session and "names nothing" by never seeing the terminal
+      assert.equal(listed, true, "the report came first: the terminal was still listed when the quit began (node-pty's 'exit' is held back)");
+      letReport();
       await within(quit, 'the quit');
       assert.equal(sweepsOf(root), 0, `QUIT NEVER NAMES A PID ITS ROOT NO LONGER OWNS: the root had exited, another process was alive under pid ${root}, and the quit's taskkill /T /F named it`);
       assert.equal(closes(), 1, 'THE CONPTY IS STILL CLOSED ONCE by the quit');
     }),
     /** (c) Quit inside the window. */
-    quitWindow: (Pty) => withTerminal(Pty, { holdBack: true }, async ({ m, root, dead, endRoot, letReport }) => {
+    quitWindow: (Pty) => withTerminal(Pty, { holdBack: true }, async ({ m, id, root, dead, pipeClosed, endRoot, letReport }) => {
       endRoot();
       await within(dead, "node-pty's wait thread to see the root dead");
+      await within(pipeClosed, "the host's output pipe close");
+      // else the quit finds no session and "names nothing" by never seeing the terminal
+      assert.ok(m.sessions.has(id), 'the window is real: the product has not been told of the exit by either route');
       reused.add(root);
       const quit = m.killAllAsync(2_000);
       letReport();
@@ -350,7 +415,7 @@ if (!WIN) {
       await within(m.killAllAsync(5_000), 'the quit');
       assert.equal(sweepsOf(root), 1, `QUIT STILL SWEEPS A LIVE ROOT ONCE: ${sweepsOf(root)} sweep(s) of a running root`);
       assert.equal(atExit, 0, "THE HOLD OUTLIVES THE QUIT'S SWEEP: the root exited while taskkill was still running, and the hold was released under it (the pid was free while taskkill named it)");
-      await swept();   // the last use of the pid: node-pty's own sweep, started by the close
+      await swept();   // the last use of the pid is the quit's own taskkill: the close sweeps nothing
       assert.ok(releases() >= 1, 'THE HOLD IS RELEASED WHEN THE QUIT IS DONE WITH THE PID');
     }),
     /** The hold reserves the pid until closeTree's last sweep is over, and not longer. */
@@ -362,7 +427,7 @@ if (!WIN) {
       await within(closed, 'the ConPTY close after the sweep');
       await turns(3);
       assert.equal(atExit, 0, 'THE HOLD OUTLIVES THE SWEEP: the root exited while taskkill was still running, and the hold was released under it (the pid was free while taskkill named it)');
-      await swept();   // the last kill is node-pty's own sweep, started by the close
+      await swept();   // the last kill is closeTree's own: the close sweeps nothing
       assert.ok(releases() >= 1, 'THE HOLD IS RELEASED AFTER THE LAST KILL: a hold kept for ever keeps a dead process object for ever');
     }),
     /** A root that exits on its own, with no kill in sight, is let go at its exit. */
@@ -459,6 +524,8 @@ if (!WIN) {
       run: (mod) => W.quitLive(mod.PtyManager), dies: /QUIT STILL SWEEPS A LIVE ROOT ONCE/ },
     { file: PTYF, name: 'K6 a hold outvotes the exit report', edits: [["  if (state === 'exited') return false;\n  if (s.hold)", '  if (s.hold)']],
       run: (mod) => W.pin(mod.PtyManager, mod), dies: /A REPORTED EXIT WINS OVER A HOLD/ },
+    { file: PTYF, name: 'K7 the quit closes only the terminals whose pid it may name', edits: [['for (const s of sessions) { this.closePty(s); this.dropHold(s); }', 'for (const s of sessions) { if (mayNamePid(s, false)) this.closePty(s); this.dropHold(s); }']],
+      run: (mod) => W.quitExited(mod.PtyManager), dies: /THE CONPTY IS STILL CLOSED ONCE/ },
     { file: PTYF, name: "X2 (Jim) the fallback's repeat drops isAlive", edits: [["return repeat ? state === 'running' && isAlive(s.proc.pid) : true;", "return repeat ? state === 'running' : true;"]],
       run: (mod) => W.fallback(mod.PtyManager), dies: /WITHOUT A HOLD A SECOND SWEEP NEEDS SOMETHING ALIVE UNDER THE PID/ },
     { file: PTYF, name: 'H1 the exit releases the hold under a sweep still running', edits: [['if (!session.holdUsers) session.hold?.release();', 'session.hold?.release();']],
@@ -471,6 +538,8 @@ if (!WIN) {
       run: (mod) => W.quitLive(mod.PtyManager), dies: /THE HOLD OUTLIVES THE QUIT'S SWEEP/ },
     { file: PTYF, name: 'H5 kill() does not count itself as a user of the hold', edits: [['    s.holdUsers = (s.holdUsers ?? 0) + 1;\n    const close', '    const close']],
       run: (mod) => W.holdLife(mod.PtyManager), dies: /THE HOLD OUTLIVES THE SWEEP/ },
+    { file: PTYF, name: 'D1 the inbox conhost (useConptyDll off): its close sweeps by pid after the kill', edits: [["useConptyDll: process.platform === 'win32'", 'useConptyDll: false']],
+      run: (mod) => W.holdLife(mod.PtyManager), dies: /NO BY-PID SWEEP AFTER THE CLOSE/ },
     { file: IDF, name: 'J1 (Jim) alive() after release() asks the addon', edits: [['      if (!open) return false;\n', '']],
       run: (mod) => W.released(mod), dies: /A RELEASED HOLD SAYS DEAD ON ITS OWN/ }
   );
