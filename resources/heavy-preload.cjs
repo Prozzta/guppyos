@@ -11,6 +11,12 @@
  * Cooperative, not enforcement: an agent can unset NODE_OPTIONS. A broker it cannot reach fails OPEN,
  * and every fail-open is one hive row (heavy-lock / lease-fail-open), so a broken token shows up.
  *
+ * HEAVY-LOCK-HELPER-TIMEOUT-FAILOPEN-108: "cannot reach" is a refused connection, a status that is
+ * not 200 (an older app has no /heavy route) or an answer that does not parse. A request that got NO
+ * answer (the helper was slow to start under load and the parent killed it, or the app did not
+ * answer in time) says nothing about the slot: the run asks again and stays queued. It never runs
+ * unlocked on a timeout (2026-11-11: two runs went ahead beside a held slot that way).
+ *
  * HEAVY-LOCK-SCRIPT-ELECTRON-LIGHT-108: a hive agent's other node processes (the agent CLIs' node
  * launchers, npm, tsc, a script) only wrap child_process: a child that is an Electron executable asks
  * the app first (see the spawn guard below). No I/O unless one does. A node process outside the hive,
@@ -78,6 +84,13 @@ const leasing = testRun || suiteRunner || preloadKind;
 const url = (process.env.HIVE_LEDGER_URL || '').replace('/ledger/', '/heavy/');
 const hive = /^http:\/\/127\.0\.0\.1:\d+\/heavy\//.test(url);
 const guard = hive && !process.versions.electron;
+// HEAVY-LOCK-HELPER-TIMEOUT-FAILOPEN-108: an Electron MAIN process (electron.exe without
+// ELECTRON_RUN_AS_NODE) is an app, not a test run: it never leases (see `if (electronMain) return;`
+// below; the spawn guard is already off in every Electron process). Its process.execPath is the
+// app, so a helper spawned from it would start a second app, and the app is not what takes a slot
+// (the node process that starts it asks, in its own spawn guard).
+const runAsNode = (env) => Object.keys(env).some((k) => k.toUpperCase() === 'ELECTRON_RUN_AS_NODE' && env[k] != null && String(env[k]) !== '');
+const electronMain = !!process.versions.electron && !runAsNode(process.env);
 if (require.main !== module && !(leasing || guard)) return;
 
 const HELPER = '--guppy-heavy-helper';
@@ -101,8 +114,8 @@ if (require.main === module) {
         process.exit(0);
       });
     });
-    req.on('timeout', () => req.destroy(new Error('timed out')));
-    req.on('error', (e) => { process.stdout.write(JSON.stringify({ state: 'error', line: String(e).slice(0, 200) })); process.exit(0); });
+    req.on('timeout', () => req.destroy(Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' })));
+    req.on('error', (e) => { process.stdout.write(JSON.stringify({ state: 'error', code: String((e && e.code) || 'EREQUEST'), line: String(e).slice(0, 200) })); process.exit(0); });
     req.end(body);
   });
   return;
@@ -117,16 +130,33 @@ const { spawnSync } = childProcess;
 function ask(req, timeoutMs) {
   const env = { ...process.env };
   delete env.NODE_OPTIONS;
+  // The helper is this file run as a script. Under an Electron binary only ELECTRON_RUN_AS_NODE makes
+  // that node, so it is pinned here, whatever this process inherited (one key, whatever its case).
+  for (const k of Object.keys(env)) if (k.toUpperCase() === 'ELECTRON_RUN_AS_NODE') delete env[k];
+  env.ELECTRON_RUN_AS_NODE = '1';
   const r = spawnSync(process.execPath, [__filename, HELPER], { input: JSON.stringify({ url, req, timeoutMs }), env, encoding: 'utf8', timeout: timeoutMs + 5_000, windowsHide: true });
-  if (r.error) return { state: 'error', line: String(r.error).slice(0, 200) };
-  try { return JSON.parse(r.stdout); } catch { return { state: 'error', line: `helper exit ${r.status}: ${String(r.stderr || '').slice(0, 160)}` }; }
+  // No answer: the parent's kill of a slow helper is ETIMEDOUT here; or the helper could not start.
+  if (r.error) return { state: 'error', code: String(r.error.code || 'ESPAWN'), line: String(r.error).slice(0, 200) };
+  // An answer that does not parse (a helper that died, or something that is not the lock).
+  try { return JSON.parse(r.stdout); } catch { return { state: 'error', unparsed: true, line: `helper exit ${r.status}: ${String(r.stderr || '').slice(0, 160)}` }; }
 }
 
-function failOpen(why) {
-  say(`[guppy] heavy lock unreachable, running unlocked: ${why}\n`);
+/** The lock is not there: the connection was refused, the status is not 200, or the answer is not the
+ *  lock's (it does not parse, or it is no state this file knows). Anything else that is not an answer
+ *  (a timeout, a reset, a helper that could not start) is NOT that: the slot may be held. */
+const unreachable = (a) => !a || typeof a !== 'object' || a.state !== 'error' || !!a.status || a.unparsed === true || a.code === 'ECONNREFUSED';
+
+/** A synchronous pause (the process must not go on to its tests meanwhile). */
+function pause(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* no pause: the next request takes its own time */ }
+}
+
+function failOpen(why) { say(`[guppy] heavy lock unreachable, running unlocked: ${why}\n`); hiveRow('lease-fail-open', why); }
+
+function hiveRow(action, why) {
   try {
     const root = process.env.HIVE_ROOT;
-    if (root) require('node:fs').appendFileSync(require('node:path').join(root, 'log.jsonl'), `${JSON.stringify({ ts: Date.now(), kind: 'heavy-lock', action: 'lease-fail-open', agentId: process.env.AGENT_ID || null, pid: process.pid, why: String(why).slice(0, 200) })}\n`);
+    if (root) require('node:fs').appendFileSync(require('node:path').join(root, 'log.jsonl'), `${JSON.stringify({ ts: Date.now(), kind: 'heavy-lock', action, agentId: process.env.AGENT_ID || null, pid: process.pid, why: String(why).slice(0, 200) })}\n`);
   } catch { /* the stderr line stands */ }
 }
 
@@ -136,6 +166,7 @@ const createdMs = Math.round(Date.now() - process.uptime() * 1000);
  *  released at exit. Returns the grant, or null when the lock failed open. */
 function hold(req, what) {
   let told = false;
+  let unanswered = false;
   for (;;) {
     const a = ask(req, 30_000);
     if (a && (a.state === 'light' || a.state === 'held') && typeof a.run === 'string') {
@@ -152,6 +183,17 @@ function hold(req, what) {
     }
     // Jim SHOULD 1: the status names a version skew (an older app has no /heavy route: 404).
     const why = a && a.line ? a.line : `unexpected answer ${JSON.stringify(a).slice(0, 120)}`;
+    if (!unreachable(a)) {
+      // HEAVY-LOCK-HELPER-TIMEOUT-FAILOPEN-108: no answer is not "run". Said once, one hive row, then
+      // it asks again for as long as it takes (the lock keeps this process queued by its pid).
+      if (!unanswered) {
+        say(`[guppy] the heavy-job lock did not answer${what} (${why}); asking again, not running unlocked\n`);
+        hiveRow('lease-ask-again', why);
+      }
+      unanswered = true;
+      pause(1_000);
+      continue;
+    }
     failOpen(a && a.status ? `status ${a.status}: ${why}` : why);
     return null;
   }
@@ -201,6 +243,7 @@ if (guard) {
   }
 }
 
+if (electronMain) return;
 if (!leasing) return;
 const files = testRun ? process.argv.slice(1) : [];
 const grant = hold({
