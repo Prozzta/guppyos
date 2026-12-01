@@ -549,6 +549,7 @@ export function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
         cols,
         rows,
         hive,
+        goal: a.goal,
         resume,
         resumeSessionId,
         requireResume: resume,

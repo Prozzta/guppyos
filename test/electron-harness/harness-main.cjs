@@ -326,6 +326,45 @@ app.whenReady().then(async () => {
       return new Promise((resolve) => setTimeout(() => resolve(true), 80));
     });
 
+    // ONE REAL MOUSE EVENT (MOUSE-TRACKING-WAKE-REFUSE-109), so a scenario can look at the page
+    // between the press, the drag and the release of one gesture. `held` adds leftButtonDown,
+    // which is what makes a move a drag (`buttons` 1) rather than a hover.
+    ipcMain.handle('harness:mouse', async (_e, { type, x, y, held, deltaY }) => {
+      const ev = { type, x: Math.round(x), y: Math.round(y), modifiers: held ? ['leftButtonDown'] : [] };
+      if (type === 'mouseDown' || type === 'mouseUp') Object.assign(ev, { button: 'left', clickCount: 1 });
+      if (type === 'mouseWheel') Object.assign(ev, { deltaX: 0, deltaY: deltaY ?? -120, canScroll: true });
+      win.webContents.sendInputEvent(ev);
+      return new Promise((resolve) => setTimeout(() => resolve(true), 80));
+    });
+
+    // PAGE FOCUS IN A HIDDEN WINDOW (MOUSE-TRACKING-WAKE-REFUSE-109). A show:false window never
+    // has OS focus, so `element.focus()` moves activeElement but fires no focus/blur event, and a
+    // focus report can never be observed. CDP focus emulation makes the page behave as a focused
+    // window's would, without showing anything.
+    ipcMain.handle('harness:focusEmulation', async (_e, { enabled }) => {
+      const dbg = win.webContents.debugger;
+      if (!dbg.isAttached()) dbg.attach('1.3');
+      await dbg.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: !!enabled });
+      return true;
+    });
+
+    // A HOVER MOVE OR A WHEEL THROUGH CDP (MT109). In the show:false window, a buttonless
+    // mouseMove and a mouseWheel sent with sendInputEvent never reached the page (the page saw
+    // no event at all), while a press, a held move and a release did. Input.dispatchMouseEvent
+    // enters the same renderer input path, arrives isTrusted, and resolves when the renderer has
+    // handled the event.
+    // A held drag move goes this way too: under suite load a held sendInputEvent mouseMove did not
+    // reach the page within the settle (seen: []), so `button`/`buttons` may name the held button.
+    ipcMain.handle('harness:cdpMouse', async (_e, { type, x, y, deltaY, button, buttons, clickCount }) => {
+      const dbg = win.webContents.debugger;
+      if (!dbg.isAttached()) dbg.attach('1.3');
+      const ev = { type, x: Math.round(x), y: Math.round(y), button: button ?? 'none', buttons: buttons ?? 0, pointerType: 'mouse' };
+      if (clickCount != null) ev.clickCount = clickCount;
+      if (type === 'mouseWheel') Object.assign(ev, { deltaX: 0, deltaY: deltaY ?? -120 });
+      await dbg.sendCommand('Input.dispatchMouseEvent', ev);
+      return new Promise((resolve) => setTimeout(() => resolve(true), 80));
+    });
+
     // THE ACCESSIBILITY TREE, NOT THE DOM. C2.11 #14 asks what a screen reader is
     // handed, which is a platform artifact computed from role, name and semantics -
     // routinely different from the markup, and not derivable from it. This is the

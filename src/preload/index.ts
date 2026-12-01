@@ -312,6 +312,9 @@ export interface SpawnPtyOptions {
   rows?: number;
   /** When present, the agent is provisioned in the hive at spawn. */
   hive?: HiveAgentMeta;
+  /** NEWFLOOR-STARTUP-MAIL-109: the agent's standing goal (hire Briefing). Main holds it so the
+   *  session's first hook carries it even before the roster reaches disk. */
+  goal?: string;
   /** When true (and cwd is a git repo), spawn the agent in its own git worktree. */
   isolate?: boolean;
   /** When true, continue the agent's prior CLI session if one was recorded

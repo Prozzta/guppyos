@@ -63,7 +63,7 @@ function rig(over = {}) {
     now: T0, mono: 0, seq: 0, timers: [],
     writes: [], record: [], logs: [],
     session: { incarnation: 1, gen: 0, outputGeneration: 1, lastHumanAt: undefined, hasOutput: true,
-      inputState: { mouseTrackingMode: 'none', inputOriginAttached: true, selfTest: 'pass' },
+      inputState: { mouseTrackingMode: 'none', mouseGestureActive: false, inputOriginAttached: true, selfTest: 'pass' },
       promptState: { block: null } },
     provider: 'codex', enter: 'submits', enterCount: 0,
     prompt: '', oracle: 'answers',
@@ -192,6 +192,28 @@ test('L0-WAKE via the owner: a refused wake types NOTHING - not the nudge text e
   assert.deepEqual(r.writes, [], 'nothing typed: no text staged and no keystroke');
   assert.equal(out.kind, 'REFUSED'); assert.equal(out.reason, 'CAPACITY_HOLD');
   assert.equal(out.detail, ADMISSION_REASON.LIMITED);
+});
+
+test('MT109 F4a via the owner: Claude fullscreen tracking ON with no gesture - the wake TYPES and commits', async () => {
+  // MOUSE-TRACKING-WAKE-REFUSE-109 acceptance: on the bundled OpenConsole a fullscreen Claude
+  // keeps ESC[?1000h ESC[?1006h on for its whole life. An idle agent must still be woken.
+  for (const mode of ['vt200', 'drag', 'any']) {
+    const r = rig();
+    r.session.inputState = { mouseTrackingMode: mode, mouseGestureActive: false, inputOriginAttached: true, selfTest: 'pass' };
+    r.runtime.ingest('jim', obs());
+    const out = await r.settle(wake(r));
+    assert.deepEqual(r.writes, ['You have new hive inbox message(s)', '\r'], mode + ': the nudge, then Enter');
+    assert.equal(out.kind, 'COMMITTED', mode);
+  }
+});
+
+test('MT109 F4b via the owner: a HELD button under tracking refuses MOUSE_GESTURE and types nothing', async () => {
+  const r = rig();
+  r.session.inputState = { mouseTrackingMode: 'drag', mouseGestureActive: true, inputOriginAttached: true, selfTest: 'pass' };
+  r.runtime.ingest('jim', obs());
+  const out = await r.settle(wake(r));
+  assert.deepEqual(r.writes, []);
+  assert.deepEqual(out, { kind: 'REFUSED', reason: 'PROVENANCE_INELIGIBLE', detail: 'MOUSE_GESTURE' });
 });
 
 test('L0-WAKE via the owner: a permitted wake types, in order - the gate is not a blanket refusal', async () => {
@@ -421,7 +443,7 @@ function realPtyRig(humanInGap) {
       if (humanInGap && d.includes('inbox') && !procWrites.includes('x')) r.at(40, () => { pm.write('pty-jim', 'x', 'HUMAN'); });
     } }
   });
-  assert.deepEqual(pm.setInputState('pty-jim', { mouseTrackingMode: 'none', inputOriginAttached: true, selfTest: 'pass' }), { ok: true });
+  assert.deepEqual(pm.setInputState('pty-jim', { mouseTrackingMode: 'none', mouseGestureActive: false, inputOriginAttached: true, selfTest: 'pass' }), { ok: true });
   assert.deepEqual(pm.setPromptState('pty-jim', { block: null }), { ok: true });
   r.runtime.ingest('jim', obs());
   const owner = new AutomaticSubmitOwner(buildOwnerDeps({
@@ -1146,7 +1168,9 @@ test('READY: every provenance ineligibility refuses, evaluated from the REAL pre
     [{ mouseTrackingMode: 'none', inputOriginAttached: false, selfTest: 'pass' }, 'UNATTACHED'],
     [{ mouseTrackingMode: 'none', inputOriginAttached: true, selfTest: 'unknown' }, 'SELFTEST_UNKNOWN'],
     [{ mouseTrackingMode: 'none', inputOriginAttached: true, selfTest: 'fail' }, 'SELFTEST_FAILED'],
-    [{ mouseTrackingMode: 'any', inputOriginAttached: true, selfTest: 'pass' }, 'MOUSE_TRACKING']
+    [{ mouseTrackingMode: 'any', mouseGestureActive: true, inputOriginAttached: true, selfTest: 'pass' }, 'MOUSE_GESTURE'],
+    // MT109: a mirror without the gesture field, under tracking, fails closed.
+    [{ mouseTrackingMode: 'any', inputOriginAttached: true, selfTest: 'pass' }, 'MOUSE_GESTURE']
   ];
   for (const [inputState, reason] of cases) {
     const r = rig();

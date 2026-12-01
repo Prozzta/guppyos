@@ -30,8 +30,8 @@ import {
   classifyPathToken, isPathToken, pathTokenMatcher, stripPathToken, type PathAction
 } from '@shared/terminalPaths';
 import {
-  attachInputOrigin, classifyOutbound, endInputWindowForOutput, markHumanOrigin, resetInputWindow,
-  runInputOriginSelfTest, type ProbeConsumer
+  attachInputOrigin, classifyOutbound, endInputWindowForOutput, isMouseGestureActive, markHumanOrigin,
+  onMouseGestureChange, resetInputWindow, runInputOriginSelfTest, type ProbeConsumer
 } from './inputOrigin';
 import type { InputOrigin } from '@shared/inputOrigin';
 import { sameInputState, type TerminalInputState } from '@shared/inputProvenance';
@@ -907,6 +907,7 @@ function releaseWebglRenderer(entry: TerminalEntry): void {
 function currentInputState(entry: TerminalEntry): TerminalInputState {
   return {
     mouseTrackingMode: entry.term.modes.mouseTrackingMode,
+    mouseGestureActive: isMouseGestureActive(),
     inputOriginAttached: entry.opened,
     selfTest: entry.inputSelfTest
   };
@@ -1003,6 +1004,12 @@ function openTerminalOnce(entry: TerminalEntry): void {
   entry.opened = true;
   noteTerminalOpen(entry.ptyId);   // STARTUP-TIMING-162 R1 (only in the first 55 s)
   entry.unsub.push(attachInputOrigin(entry.ptyId, entry.term));
+  // MOUSE-TRACKING-WAKE-REFUSE-109: mirror a held button to main. Only a terminal with
+  // tracking on reports it (the predicate ignores the gesture otherwise, and a click must
+  // not fan out one IPC per terminal); a later mode change reports the live value anyway.
+  entry.unsub.push(onMouseGestureChange(() => {
+    if (entry.term.modes.mouseTrackingMode !== 'none') reportInputState(entry, entry.generation);
+  }));
   establishInputProvenance(entry);
 }
 

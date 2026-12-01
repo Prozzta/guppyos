@@ -1297,6 +1297,7 @@ export function useHive(config: HarnessConfig | null): void {
           isolate: false,
           // Reattach the agent's prior session so no context is lost on revive.
           resume: true,
+          goal: a.goal,
           hive
         });
         if (res.ok) {

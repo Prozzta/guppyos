@@ -87,6 +87,9 @@ test('ZT-I2 (3): no upkeep path in src/main or src/shared spawns claude in print
     ['src/main/procIdentity.ts', "run('ps', ['-o', 'lstart=', '-p', String(pid)], { timeout: 2_000, windowsHide: true }, (err, stdout) => {"],
     // Copilot's visible worker session takes its brief this way: an agent the Human sees, not upkeep.
     ['src/shared/agentProvider.ts', "initialPromptFlag: '-p',"],
+    // NEWFLOOR-STARTUP-MAIL-109's ownsFirstTurn READS a worker's own argv for these flags, to leave a headless or
+    // resumed command line alone. It adds none of them (workerStartup.ts imports nothing and spawns nothing).
+    ['src/shared/workerStartup.ts', "const CLAUDE_OWN_SESSION_FLAGS: ReadonlySet<string> = new Set(['--resume', '-r', '--continue', '-c', '--print', '-p']);"],
     // CLAIMS-90 M5 derivedGit.ts: git's patch flag (`git log -p`, `git diff-tree -p`), not claude's print mode.
     ['src/main/claims/derivedGit.ts', "const r = await git(this.repo, ['log', '--branches', '--tags', '--remotes', '--reverse', '--no-color', '-U0', '-p', '--format=%x1e%H%x1f%ct', '--', 'package.json'], this.o);"],
     ['src/main/claims/derivedGit.ts', "const r = await git(this.repo, ['diff-tree', '--no-commit-id', '--root', '-r', '-p', '-U0', '--no-color', '--no-renames', commit], this.o);"]

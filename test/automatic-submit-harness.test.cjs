@@ -36,7 +36,7 @@ test('the scenario ran, every terminal rendered, and both mirrors ARRIVED throug
   assert.equal(r.ok, true, `scenario failed: ${r.error ?? ''}`);
   assert.equal(r.gapMs, 140, 'the gap is the production 140ms, in real time');
   for (const arm of ['ctl', 'int', 'cpr', 'abt', 'abn', 'drf']) assert.equal(r[arm].ready, true, `${arm}: input-state mirror, prompt mirror and self-test all arrived`);
-  assert.deepEqual(r.ctl.inputState, { mouseTrackingMode: 'none', inputOriginAttached: true, selfTest: 'pass' },
+  assert.deepEqual(r.ctl.inputState, { mouseTrackingMode: 'none', mouseGestureActive: false, inputOriginAttached: true, selfTest: 'pass' },
     'eligibility is decided on the REAL mirrored input state');
   assert.deepEqual(r.ctl.promptBlocksBefore, [null], 'the prompt mirror reported a FREE prompt (null), which is news and not silence');
 });

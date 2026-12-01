@@ -81,7 +81,7 @@ test('the wire origin is exactly four values and nothing else passes', () => {
 
 // ─── the predicate, whole truth table ───────────────────────────────────────
 
-const GOOD = { mouseTrackingMode: 'none', inputOriginAttached: true, selfTest: 'pass' };
+const GOOD = { mouseTrackingMode: 'none', mouseGestureActive: false, inputOriginAttached: true, selfTest: 'pass' };
 
 test('eligibility fails CLOSED on absence: no mirror is UNKNOWN, and UNKNOWN is ineligible', () => {
   assert.deepEqual(automaticDeliveryEligibility(undefined), { eligible: false, reason: 'NO_STATE' });
@@ -96,10 +96,37 @@ test('eligibility refuses each missing precondition by NAME, in evidence order',
   assert.deepEqual(automaticDeliveryEligibility({ ...GOOD, selfTest: 'fail' }),
     { eligible: false, reason: 'SELFTEST_FAILED' });
   for (const mode of ['x10', 'vt200', 'drag', 'any']) {
-    assert.deepEqual(automaticDeliveryEligibility({ ...GOOD, mouseTrackingMode: mode }),
-      { eligible: false, reason: 'MOUSE_TRACKING', detail: mode }, mode);
+    assert.deepEqual(automaticDeliveryEligibility({ ...GOOD, mouseTrackingMode: mode, mouseGestureActive: true }),
+      { eligible: false, reason: 'MOUSE_GESTURE', detail: mode }, mode);
   }
   assert.deepEqual(automaticDeliveryEligibility(GOOD), { eligible: true });
+});
+
+// MOUSE-TRACKING-WAKE-REFUSE-109. Claude fullscreen keeps tracking on for its whole life
+// (ESC[?1000h ESC[?1006h, passed through by the bundled OpenConsole since 1.1.108), so
+// tracking alone must not refuse: every report is observed by inputOrigin's window
+// capture listeners. A held button is a gesture in progress and does refuse.
+test('MT109 F4a: tracking on with NO gesture is ELIGIBLE, for every tracking mode', () => {
+  for (const mode of ['x10', 'vt200', 'drag', 'any']) {
+    assert.deepEqual(automaticDeliveryEligibility({ ...GOOD, mouseTrackingMode: mode, mouseGestureActive: false }),
+      { eligible: true }, mode);
+  }
+});
+
+test('MT109 F4b: a held button under tracking refuses MOUSE_GESTURE; without tracking it does not matter', () => {
+  assert.deepEqual(automaticDeliveryEligibility({ ...GOOD, mouseTrackingMode: 'any', mouseGestureActive: true }),
+    { eligible: false, reason: 'MOUSE_GESTURE', detail: 'any' });
+  // No tracking: a click makes no PTY bytes, so a gesture elsewhere in the app is not a reason.
+  assert.deepEqual(automaticDeliveryEligibility({ ...GOOD, mouseTrackingMode: 'none', mouseGestureActive: true }),
+    { eligible: true });
+  // Fail closed: a mirror WITHOUT the gesture field (an older renderer, a hand-built fixture)
+  // under tracking is refused, never read as "no gesture".
+  const { mouseGestureActive: _drop, ...noField } = GOOD;
+  assert.deepEqual(automaticDeliveryEligibility({ ...noField, mouseTrackingMode: 'vt200' }),
+    { eligible: false, reason: 'MOUSE_GESTURE', detail: 'vt200' });
+  // The earlier preconditions still come first.
+  assert.deepEqual(automaticDeliveryEligibility({ ...GOOD, mouseTrackingMode: 'any', mouseGestureActive: false, selfTest: 'fail' }),
+    { eligible: false, reason: 'SELFTEST_FAILED' });
 });
 
 test('eligibility is RE-ENTRANT: the same terminal flips with its mode and flips back', () => {
@@ -108,7 +135,12 @@ test('eligibility is RE-ENTRANT: the same terminal flips with its mode and flips
   const live = { ...GOOD };
   assert.equal(automaticDeliveryEligibility(live).eligible, true);
   live.mouseTrackingMode = 'drag';
+  assert.equal(automaticDeliveryEligibility(live).eligible, true);
+  live.mouseGestureActive = true;
   assert.equal(automaticDeliveryEligibility(live).eligible, false);
+  live.mouseGestureActive = false;
+  assert.equal(automaticDeliveryEligibility(live).eligible, true);
+  live.mouseGestureActive = true;
   live.mouseTrackingMode = 'none';
   assert.equal(automaticDeliveryEligibility(live).eligible, true);
 });
@@ -130,6 +162,8 @@ test('the mirror validator refuses a malformed report rather than storing it', (
     { ...GOOD, mouseTrackingMode: undefined },
     { ...GOOD, inputOriginAttached: 'yes' },
     { ...GOOD, selfTest: 'passed' },
+    { ...GOOD, mouseGestureActive: 'no' },
+    { ...GOOD, mouseGestureActive: undefined },
     { mouseTrackingMode: 'none', inputOriginAttached: true }
   ]) assert.equal(isTerminalInputState(bad), false, JSON.stringify(bad));
 });
@@ -139,6 +173,7 @@ test('sameInputState is structural, so the renderer reports on change only', () 
   assert.equal(sameInputState(undefined, GOOD), false);
   assert.equal(sameInputState(GOOD, { ...GOOD, selfTest: 'unknown' }), false);
   assert.equal(sameInputState(GOOD, { ...GOOD, mouseTrackingMode: 'any' }), false);
+  assert.equal(sameInputState(GOOD, { ...GOOD, mouseGestureActive: true }), false);
 });
 
 // ─── the generation: through write(), not through a counter ────────────────
@@ -355,6 +390,15 @@ test('focus and blur are excluded by name and appear in no listened-to list', ()
   // And nothing addEventListener()s them anywhere in the module.
   const mod = src('src/renderer/src/components/inputOrigin.ts');
   assert.doesNotMatch(mod, /addEventListener\(\s*'(focus|blur)'/);
+  // MT109: the mouse half's window listeners. focus/blur never STAMP a mouse dispatch (so a
+  // focus report can never borrow a mouse window); the window's own blur may only END a
+  // gesture, the way a lost mouseup would otherwise leave it held.
+  const { MOUSE_WINDOW_EVENTS, MOUSE_GESTURE_END_EVENTS } = loadTs('src/renderer/src/components/inputOrigin.ts');
+  assert.deepEqual([...MOUSE_WINDOW_EVENTS], ['mousedown', 'mouseup', 'mousemove', 'wheel']);
+  assert.deepEqual([...MOUSE_GESTURE_END_EVENTS], ['pointercancel', 'blur']);
+  const onEnd = mod.match(/const onEnd = \(ev: Event\) => \{([\s\S]*?)\n  \};/);
+  assert.ok(onEnd, 'onEnd found');
+  assert.doesNotMatch(onEnd[1], /mouse\.event|setGesture\(true|HUMAN/, 'the end listener only ends a gesture');
 });
 
 test('the provenance module reads no private xterm state and never touches wasUserInput', () => {

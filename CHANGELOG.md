@@ -12,6 +12,34 @@ All notable changes to this project are documented here. The format is based on
 > v0.4.5 (below). Earlier 1.1.x releases are described on the
 > [releases page](https://github.com/Prozzta/guppyos/releases).
 
+## [1.1.109] — 2026-12-01
+
+**Automatic wakes reach a Claude agent in its fullscreen view again, and workers hired onto a new floor start on their own.**
+Rollback: 1.1.108 (reinstall).
+
+### Fixed
+
+- **A wake is no longer refused because the terminal has mouse tracking on.** 1.1.108 runs
+  terminals on the bundled OpenConsole, which passes Claude's fullscreen mouse mode through, so
+  every automatic wake to a fullscreen Claude agent was refused (PROVENANCE_INELIGIBLE
+  MOUSE_TRACKING). A wake is now refused only while a mouse button is held in that terminal (a
+  drag), and goes through once it is released. Mouse reports from a real click, drag, hover or
+  wheel count as the human's own input, like a key. (MOUSE-TRACKING-WAKE-REFUSE-109)
+- **A worker hired onto a new floor starts on its own.** Workers hired from imported JSONs sat
+  idle until god typed into each terminal. A fresh worker (Claude, or a Codex that takes its
+  protocol from its developer instructions) now gets one start-up prompt on its command line, the
+  way god gets its orientation. A resumed worker, or a command line that itself resumes, runs
+  headless or carries a prompt, is left alone. The worker's goal now reaches it at SessionStart
+  even before the roster lists it, and the bundled md-* skills name Guppy.
+  (NEWFLOOR-STARTUP-MAIL-109)
+
+### Please check (live, on this release)
+
+- **Wakes reach a fullscreen agent:** with a Claude agent in its fullscreen view, send it mail and
+  confirm it wakes; hold a mouse drag in its terminal and confirm the wake waits for the release.
+- **A new floor starts itself:** hire workers from an imported JSON on a new floor and confirm each
+  one starts working without anyone typing into its terminal.
+
 ## [1.1.108] — 2026-11-29
 
 **Mail and the memory ledger no longer pause the app on a large hive, the heavy-job slot goes to the agent it was meant for, and background saves on Windows are no longer lost while a file is being read.**
@@ -2458,7 +2486,7 @@ palace, and starts far fewer processes for agent hooks.** Source `595dd3b5`; rol
   per ~170-byte chunk (a 3.26 MB burst: 20,683 messages → 197). Keystroke echo is still sent
   immediately.
 
-## Fork milestones (1.1.45 – 1.1.108)
+## Fork milestones (1.1.45 – 1.1.109)
 
 > Moved here from the README. This is the shape of the fork line, milestone by milestone; the
 > dated entries above and the [releases page](https://github.com/Prozzta/guppyos/releases) have the detail.
@@ -2678,9 +2706,12 @@ wholesale merges. The shape of the line, as evidence for the three ideas in the 
 - **Terminal colours and fonts in Settings** (1.1.107) — agent terminals
   colour paths (relative ones too), commit IDs, versions and errors without changing the pty
   output, and the terminal font is picked in Settings from four bundled faces.
-- **No pauses from mail and memory on a large hive** (1.1.108, the current release) — mail
+- **No pauses from mail and memory on a large hive** (1.1.108) — mail
   delivery, the mail ledger and a damaged memory ledger no longer hold the app on a long history,
   the heavy-job slot reaches the agent it was reserved for, and background saves survive a reader.
+- **Wakes reach fullscreen agents, new floors start themselves** (1.1.109, the current release) —
+  a wake waits only for a held mouse drag instead of being refused under mouse tracking, and
+  workers hired onto a new floor get a start-up prompt and their goal.
 
 Every milestone carries a dated human acceptance and evidence tag in the fork's
 internal mission ledger; this section keeps only the shape.
