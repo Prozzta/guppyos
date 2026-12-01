@@ -24,6 +24,8 @@ declare global {
       report: (payload: unknown) => void;
       key: (keyCode: string, char?: string) => Promise<boolean>;
       mouse: (type: 'mouseDown' | 'mouseMove' | 'mouseUp' | 'mouseWheel', x: number, y: number, held?: boolean, deltaY?: number) => Promise<boolean>;
+      click: (x: number, y: number) => Promise<boolean>;
+      focusEmulation: (enabled: boolean) => Promise<boolean>;
     };
     cth: Record<string, unknown>;
   }
@@ -124,7 +126,17 @@ window.__harnessRun = async () => {
       await new Promise<void>((r) => { setTimeout(r, 150); });
     };
     const lastState = () => states[states.length - 1] as unknown as TerminalInputState;
+    // What the page itself saw, per phase: event type, trusted, buttons, target class. A phase
+    // that emitted nothing then says whether the event never arrived or xterm ignored it.
+    const seen: string[] = [];
+    const see = (e: Event) => {
+      const t = e.target as Element | null;
+      seen.push(`${e.type}:${e.isTrusted ? 'T' : 'U'}:${(e as MouseEvent).buttons ?? '-'}:${t?.className || t?.nodeName || '?'}`);
+    };
+    for (const type of ['mousedown', 'mouseup', 'mousemove', 'wheel', 'focus', 'blur']) window.addEventListener(type, see, { capture: true });
     const phase = () => ({
+      seen: seen.splice(0),
+      hasFocus: document.hasFocus(),
       sent: sent.map((s) => ({ origin: s.origin, data: s.data })),
       gesture: isMouseGestureActive(),
       mirrored: lastState()?.mouseGestureActive,
@@ -164,6 +176,7 @@ window.__harnessRun = async () => {
     await flush();
     sent.length = 0;
     await window.harness.mouse('mouseMove', inX + 20, inY + 20);
+    await window.harness.mouse('mouseMove', inX + 40, inY + 40);
     await window.harness.mouse('mouseWheel', inX + 20, inY + 20, false, -120);
     await flush();
     mouse.hover = phase();
@@ -177,6 +190,9 @@ window.__harnessRun = async () => {
     deliver('\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[?1004h');
     await flush();
     const focus: Record<string, unknown> = { mode: term.modes.mouseTrackingMode };
+    // A hidden window has no OS focus, so focus events would never fire: emulate a focused page.
+    await window.harness.focusEmulation(true);
+    focus.hasFocus = document.hasFocus();
     term.blur();
     await flush();
     const dirtyBefore = entry.inputDirty;
@@ -189,6 +205,7 @@ window.__harnessRun = async () => {
     focus.dirtyBefore = dirtyBefore;
     focus.dirtyAfter = entry.inputDirty;
     focus.lineSame = entry.lineBuf === lineBefore;
+    focus.seen = seen.splice(0);
     // The same click with Claude's tracking on: its report is HUMAN, the focus report CONTROL.
     deliver('\x1b[?1000h\x1b[?1006h');
     await flush();
@@ -201,6 +218,7 @@ window.__harnessRun = async () => {
     focus.trackedDirtyAfter = entry.inputDirty;
     focus.trackedLineSame = entry.lineBuf === lineBefore;
     focus.gestureAfter = isMouseGestureActive();
+    focus.trackedSeen = seen.splice(0);
     result.focus = focus;
     result.ok = true;
   } catch (e) {

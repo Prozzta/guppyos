@@ -88,7 +88,7 @@ test('MT109 F4c: a trusted press-drag-release under tracking is HUMAN, and refus
   assert.deepEqual(m.down.eligible, { eligible: false, reason: 'MOUSE_GESTURE', detail: 'drag' }, 'a held press refuses');
   assert.deepEqual(m.up.eligible, { eligible: true }, 'released: eligible again');
   // Any-event hover and a wheel: HUMAN reports, no gesture, eligible.
-  assert.ok(m.hover.sent.length >= 2, `hover and wheel emitted reports (${show(m.hover.sent)})`);
+  assert.ok(m.hover.sent.length >= 2, `hover and wheel emitted reports (${show(m.hover)})`);
   for (const s of m.hover.sent) {
     assert.match(s.data, SGR, `hover/wheel: an SGR report (${show(s)})`);
     assert.equal(s.origin, 'HUMAN', `hover/wheel: HUMAN (${show(s)})`);
@@ -109,11 +109,12 @@ test('MT109 focus report: a trusted click-focus under ?1004h writes ESC[I as CON
   const f = r.focus;
   assert.equal(f.mode, 'none');
   assert.equal(f.focused, true, 'the click focused the terminal');
-  assert.deepEqual(f.sent, [{ origin: 'CONTROL', data: '\x1b[I' }], `untracked: only the focus report, CONTROL (${show(f.sent)})`);
+  assert.equal(f.hasFocus, true, `focus emulation gave the hidden page focus (${show(f)})`);
+  assert.deepEqual(f.sent, [{ origin: 'CONTROL', data: '\x1b[I' }], `untracked: only the focus report, CONTROL (${show(f)})`);
   assert.equal(f.dirtyAfter, f.dirtyBefore, 'inputDirty unchanged');
   assert.equal(f.lineSame, true, 'the draft line buffer unchanged');
   const focusIn = f.trackedSent.filter((s) => s.data === '\x1b[I');
-  assert.deepEqual(focusIn, [{ origin: 'CONTROL', data: '\x1b[I' }], `tracked: the focus report is CONTROL (${show(f.trackedSent)})`);
+  assert.deepEqual(focusIn, [{ origin: 'CONTROL', data: '\x1b[I' }], `tracked: the focus report is CONTROL (${show(f)})`);
   const reports = f.trackedSent.filter((s) => s.data !== '\x1b[I');
   assert.ok(reports.length >= 2, `tracked: press and release reports (${show(f.trackedSent)})`);
   for (const s of reports) {

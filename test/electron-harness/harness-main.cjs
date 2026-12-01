@@ -337,6 +337,17 @@ app.whenReady().then(async () => {
       return new Promise((resolve) => setTimeout(() => resolve(true), 80));
     });
 
+    // PAGE FOCUS IN A HIDDEN WINDOW (MOUSE-TRACKING-WAKE-REFUSE-109). A show:false window never
+    // has OS focus, so `element.focus()` moves activeElement but fires no focus/blur event, and a
+    // focus report can never be observed. CDP focus emulation makes the page behave as a focused
+    // window's would, without showing anything.
+    ipcMain.handle('harness:focusEmulation', async (_e, { enabled }) => {
+      const dbg = win.webContents.debugger;
+      if (!dbg.isAttached()) dbg.attach('1.3');
+      await dbg.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: !!enabled });
+      return true;
+    });
+
     // THE ACCESSIBILITY TREE, NOT THE DOM. C2.11 #14 asks what a screen reader is
     // handed, which is a platform artifact computed from role, name and semantics -
     // routinely different from the markup, and not derivable from it. This is the
