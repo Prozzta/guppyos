@@ -26,6 +26,7 @@ declare global {
       mouse: (type: 'mouseDown' | 'mouseMove' | 'mouseUp' | 'mouseWheel', x: number, y: number, held?: boolean, deltaY?: number) => Promise<boolean>;
       click: (x: number, y: number) => Promise<boolean>;
       focusEmulation: (enabled: boolean) => Promise<boolean>;
+      cdpMouse: (type: 'mouseMoved' | 'mouseWheel', x: number, y: number, deltaY?: number) => Promise<boolean>;
     };
     cth: Record<string, unknown>;
   }
@@ -178,6 +179,14 @@ window.__harnessRun = async () => {
     await window.harness.mouse('mouseMove', inX + 20, inY + 20);
     await window.harness.mouse('mouseMove', inX + 40, inY + 40);
     await window.harness.mouse('mouseWheel', inX + 20, inY + 20, false, -120);
+    await flush();
+    // Diagnostic only: in the hidden window these never reached the page (seen: []).
+    mouse.hoverSendInput = phase();
+    // The asserted drive: the same hover moves and wheel through CDP Input, still trusted.
+    sent.length = 0;
+    await window.harness.cdpMouse('mouseMoved', inX + 60, inY + 20);
+    await window.harness.cdpMouse('mouseMoved', inX + 80, inY + 40);
+    await window.harness.cdpMouse('mouseWheel', inX + 80, inY + 40, -120);
     await flush();
     mouse.hover = phase();
     over.remove();

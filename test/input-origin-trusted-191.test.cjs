@@ -88,7 +88,9 @@ test('MT109 F4c: a trusted press-drag-release under tracking is HUMAN, and refus
   assert.deepEqual(m.down.eligible, { eligible: false, reason: 'MOUSE_GESTURE', detail: 'drag' }, 'a held press refuses');
   assert.deepEqual(m.up.eligible, { eligible: true }, 'released: eligible again');
   // Any-event hover and a wheel: HUMAN reports, no gesture, eligible.
-  assert.ok(m.hover.sent.length >= 2, `hover and wheel emitted reports (${show(m.hover)})`);
+  assert.ok(m.hover.sent.length >= 2, `hover and wheel emitted reports (${show(m.hover)}; sendInputEvent leg: ${show(m.hoverSendInput)})`);
+  assert.ok(m.hover.seen.some((x) => /^mousemove:T:0:/.test(x)), `a TRUSTED buttonless move reached the page (${show(m.hover.seen)})`);
+  assert.ok(m.hover.seen.some((x) => /^wheel:T:/.test(x)), `a TRUSTED wheel reached the page (${show(m.hover.seen)})`);
   for (const s of m.hover.sent) {
     assert.match(s.data, SGR, `hover/wheel: an SGR report (${show(s)})`);
     assert.equal(s.origin, 'HUMAN', `hover/wheel: HUMAN (${show(s)})`);

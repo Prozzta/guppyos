@@ -348,6 +348,20 @@ app.whenReady().then(async () => {
       return true;
     });
 
+    // A HOVER MOVE OR A WHEEL THROUGH CDP (MT109). In the show:false window, a buttonless
+    // mouseMove and a mouseWheel sent with sendInputEvent never reached the page (the page saw
+    // no event at all), while a press, a held move and a release did. Input.dispatchMouseEvent
+    // enters the same renderer input path, arrives isTrusted, and resolves when the renderer has
+    // handled the event.
+    ipcMain.handle('harness:cdpMouse', async (_e, { type, x, y, deltaY }) => {
+      const dbg = win.webContents.debugger;
+      if (!dbg.isAttached()) dbg.attach('1.3');
+      const ev = { type, x: Math.round(x), y: Math.round(y), button: 'none', buttons: 0, pointerType: 'mouse' };
+      if (type === 'mouseWheel') Object.assign(ev, { deltaX: 0, deltaY: deltaY ?? -120 });
+      await dbg.sendCommand('Input.dispatchMouseEvent', ev);
+      return new Promise((resolve) => setTimeout(() => resolve(true), 80));
+    });
+
     // THE ACCESSIBILITY TREE, NOT THE DOM. C2.11 #14 asks what a screen reader is
     // handed, which is a platform artifact computed from role, name and semantics -
     // routinely different from the markup, and not derivable from it. This is the
