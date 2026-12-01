@@ -441,6 +441,8 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
       isolate: resuming ? false : isolate,
       // #2 — continue an existing Claude session in this agent's cwd.
       resumeSessionId: resuming ? resumeSessionId.trim() : undefined,
+      // NEWFLOOR-STARTUP-MAIL-109: the briefing rides with the spawn (the roster write comes later).
+      goal: goal.trim() || undefined,
       // Provision this agent in the hive (memory + mailbox + identity/protocol).
       hive: {
         id,

@@ -95,6 +95,8 @@ import { CompactHealthWatch } from './compactHealth';
 import { billedEquivalentTokens, rawTokens } from '../shared/tokenWeights';
 import { createRendererErrorGate } from '../shared/rendererError';
 import { withGodOrientationArg } from '../shared/godOrientation';
+import { withWorkerStartupArg } from '../shared/workerStartup';
+import { StandingGoals } from './standingGoal';
 import { rendererErrorRow } from './rendererErrorLog';
 import {
   runStandupTick, projectTasks,
@@ -772,16 +774,11 @@ telemetry.onApiError((agentId) => breaker.recordError(agentId));
 const roster = new RosterStore(() => readConfig().harnessHome);
 // LAG-MAIN-PERSIST-OFFMAIN: the roster's async writes join the one bounded settle (quit, reset, home change).
 joinOnSettle(() => roster.settleAsyncWrite());
+// NEWFLOOR-STARTUP-MAIL-109 (B): the roster once it lists the agent, else the goal its spawn carried
+// (the renderer's roster write lands about when SessionStart fires; see standingGoal.ts).
+const standingGoals = new StandingGoals(() => roster.read()?.agents ?? null);
 function standingGoalFromRoster(agentId: string): string | null {
-  const snap = roster.read();
-  if (!snap || !Array.isArray(snap.agents)) return null;
-  for (const entry of snap.agents) {
-    if (!entry || typeof entry !== 'object') continue;
-    const a = entry as { id?: unknown; goal?: unknown };
-    if (a.id !== agentId) continue;
-    return typeof a.goal === 'string' && a.goal.trim() ? a.goal.trim() : null;
-  }
-  return null;
+  return standingGoals.get(agentId);
 }
 // Inbox-wake coordinator (pre-M1 event-wake bridge; was the #151 worker watchdog). EVERY
 // agent, god included, is woken the same way: a durable delivery, a lifecycle or control
@@ -5479,7 +5476,7 @@ function findCodexHomeForSession(sessionId: string, siblingsRoot: string): strin
 
 /** Spawn options shared by the `pty:spawn` IPC handler and the god-triggered
  *  ephemeral-worker watcher. */
-type AgentSpawnOptions = SpawnOptions & { hive?: AgentMeta; isolate?: boolean; resume?: boolean; requireResume?: boolean; resumeSessionId?: string; provider?: AgentProvider; noAutoInstall?: boolean; startFresh?: boolean };
+type AgentSpawnOptions = SpawnOptions & { hive?: AgentMeta; isolate?: boolean; resume?: boolean; requireResume?: boolean; resumeSessionId?: string; provider?: AgentProvider; noAutoInstall?: boolean; startFresh?: boolean; goal?: string };
 
 ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
   if (!opts || typeof opts.id !== 'string' || typeof opts.cwd !== 'string' || typeof opts.command !== 'string') {
@@ -5650,6 +5647,8 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   // seedDelivery:'type-into-tui') rather than passed on argv. Surfaced in the spawn
   // result so the renderer types it through the per-pty write-chain. (ondev-b)
   let seedPrompt: string | undefined;
+  // NEWFLOOR-STARTUP-MAIL-109: the injection left the CLI with no user turn and no prompt on argv.
+  let startsIdle = false;
   // `pathPrepend` is main's alone (the memory command's dir); never taken from the renderer.
   opts.pathPrepend = undefined;
   opts.nodeRequire = undefined;
@@ -5696,6 +5695,8 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
         if (gate.reason !== 'supported') hive.appendLog({ kind: 'codex-no-daemon', agentId: opts.hive.id, noDaemon: gate.noDaemon, reason: gate.reason, version: cli.version });
         codexVersion = cli.version ?? null;
       }
+      // NEWFLOOR-STARTUP-MAIL-109 (B): held before the CLI starts, so its SessionStart hook reads it.
+      standingGoals.noteSpawn(opts.hive.id, opts.goal);
       const inj = await hive.ensureAgent(
         { ...opts.hive, cwd: opts.cwd, provider },
         {
@@ -5734,6 +5735,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       if (inj.refusal) return { ok: false, error: inj.refusal, ...(inj.codexLayerOptIn ? { codexLayerOptIn: inj.codexLayerOptIn } : {}) };
       opts.args = [...(opts.args ?? []), ...inj.args];
       seedPrompt = inj.seedPrompt;
+      startsIdle = inj.startsIdle === true;
       // The `kg` CLI at the enterprise knowledge store (empty when the KG is off).
       opts.env = { ...(opts.env ?? {}), ...inj.env, ...knowledge.env() };
       // NATIVE-MEMORY: the agent's MEMORY_TOKEN, and the `memory` command's dir FIRST on its
@@ -6051,6 +6053,15 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       error: 'Existing session could not be resumed; no replacement process was started.',
       ...(resumeNotFound ? { resumeNotFound: true } : {})
     };
+  }
+  // NEWFLOOR-STARTUP-MAIL-109 (A, shared/workerStartup.ts): a FRESH worker gets one start-up prompt
+  // as its CLI's initial prompt, decided here by THIS spawn's resume outcome (both resume blocks
+  // above have run), so a resumed worker gets none. Claude, and a Codex whose protocol is its
+  // developer_instructions: the two that otherwise start with no user turn.
+  if (opts.hive && !opts.hive.isGod && !opts.hive.isAssistant && (claudeProvider || (provider === 'codex' && startsIdle))) {
+    const w = withWorkerStartupArg(opts.args ?? [], { fresh: !didResume, name: opts.hive.name, provider: claudeProvider ? 'claude' : 'codex' });
+    opts.args = w.args;
+    if (w.onArgv) hive.appendLog({ kind: 'worker-startup-argv', agentId: opts.hive.id, provider, chars: w.args[w.args.length - 1].length });
   }
   // Remember which agent owns this PTY so closing the tab can archive it. A
   // live terminal means active — ensureAgent above already cleared `archived`.

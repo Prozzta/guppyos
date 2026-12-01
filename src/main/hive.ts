@@ -418,6 +418,10 @@ export interface SpawnInjection {
    *  bare TUI rejects a positional seed. The renderer types it through the same
    *  per-pty write-chain as the inbox-wake nudge. (ondev-b) */
   seedPrompt?: string;
+  /** NEWFLOOR-STARTUP-MAIL-109: set when the CLI starts with NO user turn and no prompt on argv
+   *  (Codex with its protocol in developer_instructions), so main may add the worker start-up
+   *  prompt as the initial prompt. */
+  startsIdle?: true;
   /** F1 — set when provisioning REFUSED to make this agent safe to start, and the
    *  spawn must be BLOCKED rather than downgraded. Today the only source is the
    *  Dev Codex credential migration: if an external credential link cannot be
@@ -2175,7 +2179,7 @@ export class HiveManager {
       }
       // Codex: the protocol is already its developer_instructions (installCodexHooks), so NO
       // positional prompt: `codex` (and `codex resume <sid>`) start without a user turn.
-      if (developerInstructionsSet) return { args: [...preArgs], env };
+      if (developerInstructionsSet) return { args: [...preArgs], env, startsIdle: true };
       if (preset.seedDelivery === 'type-into-tui') return { args: [...preArgs], env, seedPrompt: prompt };
       // If a provider somehow exposes neither a flag nor a positional prompt, spawn bare.
       if (flag) return { args: [...preArgs, flag, prompt], env };

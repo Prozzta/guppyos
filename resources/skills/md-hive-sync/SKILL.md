@@ -2,14 +2,14 @@
 name: md-hive-sync
 version: 1.1.0
 description: |
-  Munder Difflin hive sync — runs the start-of-task hive protocol steps:
+  Guppy hive sync — runs the start-of-task hive protocol steps:
   reads your standing lessons, recalls memory with `memory wake-up` /
   `memory search` / `memory get`, handles the hive mail in your context, and
   reminds you where to record durable facts before ending.
   Use when asked to "sync with the hive", "check my inbox", "hive status",
   or "hive sync".
   Proactively suggest at the start of a new task if you haven't synced with
-  the hive in this conversation. (munder-difflin)
+  the hive in this conversation. (guppy)
 allowed-tools:
   - Read
   - Bash
