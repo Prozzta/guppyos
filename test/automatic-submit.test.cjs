@@ -474,7 +474,7 @@ K.capabilityUnknownNeverInheritsCapacityProceed = async (mod) => {
 };
 
 K.provenanceFailsClosedAtReady = async (mod) => {
-  for (const reason of ['NO_STATE', 'UNATTACHED', 'SELFTEST_UNKNOWN', 'SELFTEST_FAILED', 'MOUSE_TRACKING']) {
+  for (const reason of ['NO_STATE', 'UNATTACHED', 'SELFTEST_UNKNOWN', 'SELFTEST_FAILED', 'MOUSE_GESTURE']) {
     const w = world({ eligible: { eligible: false, reason } });
     const out = await settle(w, owner(mod, w).submit(req()));
     assert.deepEqual(w.writes, [], `${reason}: unproven provenance means NOTHING is typed`);
@@ -483,10 +483,10 @@ K.provenanceFailsClosedAtReady = async (mod) => {
 };
 
 K.provenanceIsReReadImmediatelyBeforeStage = async (mod) => {
-  // Eligible at READY, mouse tracking turns on during the readiness wait. RUNTIME AND
+  // Eligible at READY, a mouse gesture starts during the readiness wait. RUNTIME AND
   // RE-ENTRANT: the answer at READY is not evidence about the moment of the write.
   const w = world({ ready: ['WAIT', 'READY'] });
-  w.at(50, () => { w.eligible = { eligible: false, reason: 'MOUSE_TRACKING' }; });
+  w.at(50, () => { w.eligible = { eligible: false, reason: 'MOUSE_GESTURE' }; });
   const out = await settle(w, owner(mod, w).submit(req()));
   assert.deepEqual(w.writes, [], 'eligibility is re-read IMMEDIATELY before STAGE, not inherited from READY');
   assert.equal(out.reason, 'PROVENANCE_INELIGIBLE');
@@ -494,9 +494,9 @@ K.provenanceIsReReadImmediatelyBeforeStage = async (mod) => {
 
 K.provenanceLostInGapIsInterfered = async (mod) => {
   const w = world();
-  w.at(50, () => { w.eligible = { eligible: false, reason: 'MOUSE_TRACKING' }; });
+  w.at(50, () => { w.eligible = { eligible: false, reason: 'MOUSE_GESTURE' }; });
   const out = await settle(w, owner(mod, w).submit(req()));
-  assert.equal(enters(w), 0, 'mouse tracking turned on in the GAP: "nobody typed" is no longer provable, so NO Enter');
+  assert.equal(enters(w), 0, 'a mouse gesture started in the GAP: "nobody typed" is no longer provable, so NO Enter');
   assert.ok(!w.writes.includes('\x15'), 'and no clear either');
   assert.equal(out.kind, 'INTERFERED');
   assert.equal(out.reason, 'PROVENANCE_LOST_AFTER_STAGE');

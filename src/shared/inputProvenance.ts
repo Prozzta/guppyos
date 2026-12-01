@@ -31,14 +31,20 @@ export type MouseTrackingMode = 'none' | 'x10' | 'vt200' | 'drag' | 'any';
 export type InputOriginSelfTest = 'unknown' | 'pass' | 'fail';
 
 export interface TerminalInputState {
-  /** xterm's own `modes.mouseTrackingMode`. Anything but 'none' means mouse-origin
-   *  input can reach the PTY through document-level listeners we cannot observe. */
+  /** xterm's own `modes.mouseTrackingMode`. Anything but 'none' means mouse events become
+   *  PTY bytes, some from document-level drag listeners. inputOrigin's window capture
+   *  listeners observe those (MOUSE-TRACKING-WAKE-REFUSE-109), so tracking alone no longer
+   *  refuses; a held button does (`mouseGestureActive`). */
   mouseTrackingMode: MouseTrackingMode;
+  /** A mouse button is held in the renderer right now (inputOrigin's window listeners).
+   *  With tracking on, a held button is a person's click or drag in progress, and an
+   *  automatic delivery must not land inside it. */
+  mouseGestureActive: boolean;
   /** The DOM half of inputOrigin is attached (after open()). Unattached means every
    *  byte classifies CONTROL - safe ONLY because this predicate refuses. */
   inputOriginAttached: boolean;
-  /** Did a synthetic keydown classify HUMAN and a DSR reply classify CONTROL, with
-   *  neither byte reaching the PTY? 'fail' means the reconstruction's ordering
+  /** Did a synthetic keydown classify HUMAN, a DECRQM reply classify CONTROL and a mouse
+   *  report from a document-level listener classify HUMAN, with no byte reaching the PTY? 'fail' means the reconstruction's ordering
    *  assumption does not hold on this build, and nothing may arm on it. */
   selfTest: InputOriginSelfTest;
 }
@@ -48,7 +54,7 @@ export type IneligibilityReason =
   | 'UNATTACHED'        // inputOrigin not attached; all bytes would read CONTROL
   | 'SELFTEST_UNKNOWN'  // self-test has not completed
   | 'SELFTEST_FAILED'   // self-test ran and the reconstruction did not hold
-  | 'MOUSE_TRACKING';   // TUI has mouse tracking on right now; invisible producers live
+  | 'MOUSE_GESTURE';    // tracking is on and a mouse button is held: a person's gesture is in progress
 
 export type Eligibility =
   | { eligible: true }
@@ -64,8 +70,11 @@ export function automaticDeliveryEligibility(state: TerminalInputState | undefin
   if (!state.inputOriginAttached) return { eligible: false, reason: 'UNATTACHED' };
   if (state.selfTest === 'unknown') return { eligible: false, reason: 'SELFTEST_UNKNOWN' };
   if (state.selfTest === 'fail') return { eligible: false, reason: 'SELFTEST_FAILED' };
-  if (state.mouseTrackingMode !== 'none') {
-    return { eligible: false, reason: 'MOUSE_TRACKING', detail: state.mouseTrackingMode };
+  // MOUSE-TRACKING-WAKE-REFUSE-109: tracking on is NOT a refusal by itself (every report is
+  // observed and classified); a gesture in progress is. Anything but an explicit false for the
+  // gesture refuses under tracking, so a mirror without the field fails closed.
+  if (state.mouseTrackingMode !== 'none' && state.mouseGestureActive !== false) {
+    return { eligible: false, reason: 'MOUSE_GESTURE', detail: state.mouseTrackingMode };
   }
   return { eligible: true };
 }
@@ -78,6 +87,7 @@ export function isTerminalInputState(v: unknown): v is TerminalInputState {
     (s.mouseTrackingMode === 'none' || s.mouseTrackingMode === 'x10' || s.mouseTrackingMode === 'vt200'
       || s.mouseTrackingMode === 'drag' || s.mouseTrackingMode === 'any')
     && typeof s.inputOriginAttached === 'boolean'
+    && typeof s.mouseGestureActive === 'boolean'
     && (s.selfTest === 'unknown' || s.selfTest === 'pass' || s.selfTest === 'fail')
   );
 }
@@ -85,5 +95,6 @@ export function isTerminalInputState(v: unknown): v is TerminalInputState {
 /** Structural equality, so the renderer reports only on change and main is not spammed. */
 export function sameInputState(a: TerminalInputState | undefined, b: TerminalInputState): boolean {
   return !!a && a.mouseTrackingMode === b.mouseTrackingMode
-    && a.inputOriginAttached === b.inputOriginAttached && a.selfTest === b.selfTest;
+    && a.inputOriginAttached === b.inputOriginAttached && a.selfTest === b.selfTest
+    && a.mouseGestureActive === b.mouseGestureActive;
 }

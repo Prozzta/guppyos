@@ -24,6 +24,8 @@ contextBridge.exposeInMainWorld('harness', {
   click: (x, y) => ipcRenderer.invoke('harness:click', { x, y }),
   // A trusted keystroke to the focused element (keyDown, char when printable, keyUp).
   key: (keyCode, char) => ipcRenderer.invoke('harness:key', { keyCode, char }),
+  // One trusted mouse event at window coordinates (mouseDown / mouseMove / mouseUp / mouseWheel).
+  mouse: (type, x, y, held, deltaY) => ipcRenderer.invoke('harness:mouse', { type, x, y, held, deltaY }),
   // The renderer process's own private / working-set MB, read by main (IMPACT-LOOP-171).
   metrics: () => ipcRenderer.invoke('harness:metrics'),
   cpu: () => ipcRenderer.invoke('harness:cpu'),

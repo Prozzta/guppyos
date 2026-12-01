@@ -46,14 +46,27 @@
  *   into the terminal during the staged gap would raise INTERFERED on the terminal's own
  *   reply. So they are not listened to, on purpose, here.
  *
+ * MOUSE REPORTS (MOUSE-TRACKING-WAKE-REFUSE-109). With mouse tracking on, xterm turns mouse
+ *   events into PTY bytes from listeners on the element AND, during a drag, on the DOCUMENT
+ *   (`_document` mouseup/mousemove, Terminal.ts:791/:794 -> CoreMouseService.ts:284), which no
+ *   listener on `term.element` can see. A CAPTURE listener on the WINDOW runs before every
+ *   document and element listener of the same dispatch, so it sees each event xterm can turn
+ *   into a report. The window is that event, by identity, exactly like the same-tick window
+ *   above, and it admits ONLY a byte shaped as a mouse report (SGR `ESC[<b;x;yM|m`, or the
+ *   X10/default `ESC[M` plus three bytes, the two encodings xterm 5.5.0 has). Anything else
+ *   emitted in that dispatch falls through to the rules above. A focus report from the click
+ *   that focuses the textarea is dispatched as a NESTED focus event, so `window.event` is the
+ *   focus event, not the mouse one, and it stays CONTROL.
+ *   The same listeners keep `mouseGestureActive` (a button is held). The provenance predicate
+ *   refuses automatic delivery while it is true on a terminal with tracking on: a wake must
+ *   not land in the middle of a person's drag. Tracking on with no button held is eligible.
+ *
  * WHAT THIS DOES NOT SEE, AND IS NOT PRETENDING TO:
- *   Mouse drag/release reports (CoreMouseService.ts:284 via `_document` listeners,
- *   Terminal.ts:791/:794) and alt-click cursor moves (SelectionService.ts:711 via
- *   `ownerDocument`, :492-493) fire on DOCUMENT-level listeners, outside any public xterm
- *   surface. The first is REFUSED at runtime by the mouse-tracking rule; the second is
- *   REMOVED by `altClickMovesCursor: false`. Neither is inferred. This module is a
- *   reconstruction, not a supported outbound origin signal, and the human accepted it on
- *   exactly those terms — keep it written that way.
+ *   Alt-click cursor moves (SelectionService.ts:711 via `ownerDocument`, :492-493) fire on a
+ *   DOCUMENT-level listener outside any public xterm surface. They are REMOVED by
+ *   `altClickMovesCursor: false`, not inferred. This module is a reconstruction, not a
+ *   supported outbound origin signal, and the human accepted it on exactly those terms —
+ *   keep it written that way.
  */
 import type { Terminal } from '@xterm/xterm';
 import type { HumanOriginReason, InputOrigin } from '@shared/inputOrigin';
@@ -95,6 +108,98 @@ export const SAME_TICK_EVENTS = ['keydown', 'keypress', 'paste', 'wheel', 'mouse
 export const HELD_EVENTS = ['input', 'compositionstart', 'compositionupdate', 'compositionend'] as const;
 /** Listened to by NOTHING here. Present so a test can assert they stay excluded. */
 export const EXCLUDED_EVENTS = ['focus', 'blur'] as const;
+/** Every mouse event xterm 5.5.0 turns into a report (bindMouse: mousedown, mouseup,
+ *  mousemove, wheel), captured on the WINDOW so document-level drag listeners are covered. */
+export const MOUSE_WINDOW_EVENTS = ['mousedown', 'mouseup', 'mousemove', 'wheel'] as const;
+/** Events that END a gesture without a mouseup reaching us: the pointer was cancelled or
+ *  the window lost focus (e.g. alt-tab while a button is held). */
+export const MOUSE_GESTURE_END_EVENTS = ['pointercancel', 'blur'] as const;
+
+/** A mouse report as xterm 5.5.0 encodes one (CoreMouseService DEFAULT_ENCODINGS): SGR and
+ *  SGR_PIXELS `ESC[<b;x;yM|m`, or DEFAULT (X10) `ESC[M` plus three bytes 0x20-0xff. */
+export function isMouseReport(data: string): boolean {
+  return /^\x1b\[(?:<\d+;\d+;\d+[Mm]|M[\x20-\xff]{3})$/.test(data);
+}
+
+/** The window-level mouse half. ONE set of listeners for the whole page (the mouse is one
+ *  device), installed with the first attached terminal and removed with the last. */
+interface MouseHalf {
+  /** The mouse event the window capture listener saw last; open while it is dispatching. */
+  event: Event | null;
+  /** A button is held right now. */
+  gesture: boolean;
+  /** Terminals attached (refcount for the listeners). */
+  users: number;
+  target: Window | null;
+  remove: (() => void) | null;
+  subscribers: Set<() => void>;
+}
+const mouse: MouseHalf = { event: null, gesture: false, users: 0, target: null, remove: null, subscribers: new Set() };
+/** The self-test's own synthetic mouse event, so it never moves the gesture state. */
+let selfTestMouseEvent: Event | null = null;
+
+function setGesture(active: boolean): void {
+  if (mouse.gesture === active) return;
+  mouse.gesture = active;
+  for (const cb of [...mouse.subscribers]) { try { cb(); } catch { /* a subscriber must not stop the rest */ } }
+}
+
+function installMouseHalf(win: Window): void {
+  mouse.users++;
+  if (mouse.remove) return;
+  const opts: AddEventListenerOptions = { capture: true, passive: true };
+  const onMouse = (ev: Event) => {
+    mouse.event = ev;
+    if (ev === selfTestMouseEvent) return;   // the self-test's probe says nothing about buttons
+    // `buttons` is the set held AFTER this event: 0 on the mouseup of the last button.
+    const b = (ev as MouseEvent).buttons;
+    setGesture(typeof b === 'number' ? b !== 0 : ev.type === 'mousedown');
+  };
+  const onEnd = (ev: Event) => {
+    // A window `blur` capture also sees every element blur in the page; only the window's
+    // own loss of focus ends a gesture.
+    if (ev.type === 'blur' && ev.target !== win) return;
+    setGesture(false);
+  };
+  for (const type of MOUSE_WINDOW_EVENTS) win.addEventListener(type, onMouse, opts);
+  for (const type of MOUSE_GESTURE_END_EVENTS) win.addEventListener(type, onEnd, opts);
+  mouse.target = win;
+  mouse.remove = () => {
+    for (const type of MOUSE_WINDOW_EVENTS) win.removeEventListener(type, onMouse, opts);
+    for (const type of MOUSE_GESTURE_END_EVENTS) win.removeEventListener(type, onEnd, opts);
+  };
+}
+
+function releaseMouseHalf(): void {
+  if (mouse.users > 0) mouse.users--;
+  if (mouse.users > 0 || !mouse.remove) return;
+  mouse.remove();
+  mouse.remove = null;
+  mouse.target = null;
+  mouse.event = null;
+  setGesture(false);
+}
+
+function mouseDispatchOpen(): boolean {
+  return mouse.event !== null && dispatching() === mouse.event;
+}
+
+/** Is a mouse button held in this page right now? Mirrored to main as
+ *  `TerminalInputState.mouseGestureActive`. False when no terminal is attached. */
+export function isMouseGestureActive(): boolean {
+  return mouse.gesture;
+}
+
+/** Call `cb` whenever `isMouseGestureActive()` changes. Returns the unsubscribe. */
+export function onMouseGestureChange(cb: () => void): () => void {
+  mouse.subscribers.add(cb);
+  return () => { mouse.subscribers.delete(cb); };
+}
+
+/** Is the window-level mouse half installed? The self-test's third leg proves more than this. */
+export function isMouseHalfAttached(): boolean {
+  return mouse.remove !== null;
+}
 
 interface HumanWindow {
   /** A `markHumanOrigin` from code we own: open for the rest of that synchronous run; a
@@ -174,10 +279,15 @@ export function attachInputOrigin(ptyId: string, term: Terminal): () => void {
   for (const type of SAME_TICK_EVENTS) el.addEventListener(type, onSameTick, opts);
   for (const type of HELD_EVENTS) el.addEventListener(type, onHeld, opts);
   // EXCLUDED_EVENTS are deliberately not attached. See header.
+  installMouseHalf(el.ownerDocument.defaultView ?? window);
 
+  let detached = false;
   const detach = () => {
+    if (detached) return;
+    detached = true;
     for (const type of SAME_TICK_EVENTS) el.removeEventListener(type, onSameTick, opts);
     for (const type of HELD_EVENTS) el.removeEventListener(type, onHeld, opts);
+    releaseMouseHalf();
     if (w.holdTimer) clearTimeout(w.holdTimer);
     windows.delete(ptyId);
   };
@@ -248,6 +358,9 @@ export function classifyOutbound(ptyId: string, data: string): InputOrigin {
   // where an ESC-prefixed byte is a legitimate human arrow/escape key. So it does
   // NOT discriminate by shape - the whole byte is the human's.
   if (sameTickOpen(w)) return 'HUMAN';
+  // A mouse report emitted inside the dispatch of a mouse event the window saw: a person's
+  // click, drag or wheel, including the document-level drag listeners (header, MOUSE REPORTS).
+  if (isMouseReport(data) && mouseDispatchOpen()) return 'HUMAN';
   if (w.held) {
     // The held window exists ONLY for the IME/`input` drain, whose only legitimate
     // human bytes are the printable composition output (diff / DEL / newValue) - none
@@ -374,12 +487,49 @@ export async function runInputOriginSelfTest(
     }));
   });
   term.write(selftestQuery(nonce));
-  return (await ctlResult) === 'CONTROL' ? 'pass' : 'fail';
+  if ((await ctlResult) !== 'CONTROL') return 'fail';
+
+  // Half 3 (MOUSE-TRACKING-WAKE-REFUSE-109): a mouse report emitted from a DOCUMENT-level
+  // listener classifies HUMAN. That is where xterm's drag reports come from, and only the
+  // window capture listener can see their dispatch. The event goes to a throwaway element
+  // with bubbles:false, so the capture path (window, document, ...) runs and NO bubble-phase
+  // listener does - xterm's document drag listeners are bubble-phase, so no report is sent
+  // and nothing reaches the pty. The document-level CAPTURE listener below stands where
+  // xterm's document listener does (after the window's, in the same dispatch); the byte is
+  // classified at the one classification point, never written.
+  return mouseSelfTest(ptyId, term) ? 'pass' : 'fail';
+}
+
+/** The third self-test half, synchronous. Exported for the harness. */
+export function mouseSelfTest(ptyId: string, term: Terminal): boolean {
+  const el = term.element;
+  const doc = el?.ownerDocument;
+  if (!el || !doc || !doc.body || !isMouseHalfAttached()) return false;
+  const probe = doc.createElement('div');
+  doc.body.appendChild(probe);
+  let origin: InputOrigin | null = null;
+  const onDoc = () => { origin = classifyOutbound(ptyId, '\x1b[<0;1;1M'); };
+  const opts: AddEventListenerOptions = { capture: true, once: true };
+  doc.addEventListener('mousemove', onDoc, opts);
+  const ev = new MouseEvent('mousemove', { bubbles: false, cancelable: false, buttons: 0 });
+  selfTestMouseEvent = ev;
+  try {
+    probe.dispatchEvent(ev);
+  } finally {
+    selfTestMouseEvent = null;
+    doc.removeEventListener('mousemove', onDoc, opts);
+    probe.remove();
+  }
+  // Outside the dispatch the same byte must NOT be HUMAN: the window closes with the event.
+  return origin === 'HUMAN' && classifyOutbound(ptyId, '\x1b[<0;1;1M') === 'CONTROL';
 }
 
 /** Test seam: the window state, read-only. Not for production decisions. */
-export function inspectInputOrigin(ptyId: string): { sameTick: boolean; held: boolean; lastReason: HumanOriginReason | null; attached: boolean } | null {
+export function inspectInputOrigin(ptyId: string): { sameTick: boolean; held: boolean; lastReason: HumanOriginReason | null; attached: boolean; mouseHalf: boolean; mouseGesture: boolean; mouseUsers: number } | null {
   const w = windows.get(ptyId);
   if (!w) return null;
-  return { sameTick: sameTickOpen(w), held: w.held, lastReason: w.lastReason, attached: w.detach != null };
+  return {
+    sameTick: sameTickOpen(w), held: w.held, lastReason: w.lastReason, attached: w.detach != null,
+    mouseHalf: isMouseHalfAttached(), mouseGesture: mouse.gesture, mouseUsers: mouse.users
+  };
 }

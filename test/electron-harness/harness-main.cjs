@@ -326,6 +326,17 @@ app.whenReady().then(async () => {
       return new Promise((resolve) => setTimeout(() => resolve(true), 80));
     });
 
+    // ONE REAL MOUSE EVENT (MOUSE-TRACKING-WAKE-REFUSE-109), so a scenario can look at the page
+    // between the press, the drag and the release of one gesture. `held` adds leftButtonDown,
+    // which is what makes a move a drag (`buttons` 1) rather than a hover.
+    ipcMain.handle('harness:mouse', async (_e, { type, x, y, held, deltaY }) => {
+      const ev = { type, x: Math.round(x), y: Math.round(y), modifiers: held ? ['leftButtonDown'] : [] };
+      if (type === 'mouseDown' || type === 'mouseUp') Object.assign(ev, { button: 'left', clickCount: 1 });
+      if (type === 'mouseWheel') Object.assign(ev, { deltaX: 0, deltaY: deltaY ?? -120, canScroll: true });
+      win.webContents.sendInputEvent(ev);
+      return new Promise((resolve) => setTimeout(() => resolve(true), 80));
+    });
+
     // THE ACCESSIBILITY TREE, NOT THE DOM. C2.11 #14 asks what a screen reader is
     // handed, which is a platform artifact computed from role, name and semantics -
     // routinely different from the markup, and not derivable from it. This is the
