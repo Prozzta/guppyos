@@ -353,10 +353,13 @@ app.whenReady().then(async () => {
     // no event at all), while a press, a held move and a release did. Input.dispatchMouseEvent
     // enters the same renderer input path, arrives isTrusted, and resolves when the renderer has
     // handled the event.
-    ipcMain.handle('harness:cdpMouse', async (_e, { type, x, y, deltaY }) => {
+    // A held drag move goes this way too: under suite load a held sendInputEvent mouseMove did not
+    // reach the page within the settle (seen: []), so `button`/`buttons` may name the held button.
+    ipcMain.handle('harness:cdpMouse', async (_e, { type, x, y, deltaY, button, buttons, clickCount }) => {
       const dbg = win.webContents.debugger;
       if (!dbg.isAttached()) dbg.attach('1.3');
-      const ev = { type, x: Math.round(x), y: Math.round(y), button: 'none', buttons: 0, pointerType: 'mouse' };
+      const ev = { type, x: Math.round(x), y: Math.round(y), button: button ?? 'none', buttons: buttons ?? 0, pointerType: 'mouse' };
+      if (clickCount != null) ev.clickCount = clickCount;
       if (type === 'mouseWheel') Object.assign(ev, { deltaX: 0, deltaY: deltaY ?? -120 });
       await dbg.sendCommand('Input.dispatchMouseEvent', ev);
       return new Promise((resolve) => setTimeout(() => resolve(true), 80));

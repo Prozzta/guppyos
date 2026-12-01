@@ -29,7 +29,7 @@ contextBridge.exposeInMainWorld('harness', {
   // CDP focus emulation, so a hidden window's page gets focus/blur events (MT109).
   focusEmulation: (enabled) => ipcRenderer.invoke('harness:focusEmulation', { enabled }),
   // A trusted hover move ('mouseMoved') or wheel ('mouseWheel') through CDP Input (MT109).
-  cdpMouse: (type, x, y, deltaY) => ipcRenderer.invoke('harness:cdpMouse', { type, x, y, deltaY }),
+  cdpMouse: (type, x, y, deltaY, held) => ipcRenderer.invoke('harness:cdpMouse', { type, x, y, deltaY, ...(held ? { button: 'left', buttons: 1 } : {}) }),
   // The renderer process's own private / working-set MB, read by main (IMPACT-LOOP-171).
   metrics: () => ipcRenderer.invoke('harness:metrics'),
   cpu: () => ipcRenderer.invoke('harness:cpu'),

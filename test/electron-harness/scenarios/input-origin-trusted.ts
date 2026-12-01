@@ -26,7 +26,7 @@ declare global {
       mouse: (type: 'mouseDown' | 'mouseMove' | 'mouseUp' | 'mouseWheel', x: number, y: number, held?: boolean, deltaY?: number) => Promise<boolean>;
       click: (x: number, y: number) => Promise<boolean>;
       focusEmulation: (enabled: boolean) => Promise<boolean>;
-      cdpMouse: (type: 'mouseMoved' | 'mouseWheel', x: number, y: number, deltaY?: number) => Promise<boolean>;
+      cdpMouse: (type: 'mouseMoved' | 'mouseWheel', x: number, y: number, deltaY?: number, held?: boolean) => Promise<boolean>;
     };
     cth: Record<string, unknown>;
   }
@@ -164,7 +164,9 @@ window.__harnessRun = async () => {
     await flush();
     mouse.down = phase();
     sent.length = 0;
-    await window.harness.mouse('mouseMove', outX, outY, true);
+    // The held drag through CDP Input, which resolves when the renderer has handled it: a held
+    // sendInputEvent move is frame-aligned and under suite load missed the settle (seen: []).
+    await window.harness.cdpMouse('mouseMoved', outX, outY, undefined, true);
     await flush();
     mouse.drag = phase();
     sent.length = 0;
